@@ -270,7 +270,7 @@ impl Render for Dashboard {
                     .border_b_1()
                     .border_color(colors.separator)
                     .child(colors.muted(format!(
-                        "{selected} de {} sistemas seleccionados",
+                        "{selected} de {} productos seleccionados",
                         System::ALL.len()
                     )))
                     .when(self.navigation.is_none(), |header| {
@@ -361,14 +361,14 @@ fn settings_panel(
         .map(|&system| controls.checkbox(system, monitor.prefs.systems.contains(&system)));
     scroll_panel("settings-panel")
         .child(startup_panel)
-        .child(title("Sistemas de producción"))
-        .child(colors.muted("Marca los sistemas que quieres vigilar. Los cambios se guardan al instante."))
+        .child(title("Productos de producción"))
+        .child(colors.muted("Marca los sistemas operativos y componentes que quieres vigilar. Los cambios se guardan al instante."))
         .when_some(monitor.prefs_error.clone(), |panel, error| {
             panel.child(div().rounded_md().bg(colors.critical_fill).text_color(colors.critical)
                 .text_sm().p_3().child(error))
         })
         .child(colors.card().child(div().grid().grid_cols(2).gap_x_6().gap_y_1().children(systems)))
-        .child(colors.muted("El filtro abarca las versiones de cada sistema. Consulta el aviso para verificar las versiones afectadas."))
+        .child(colors.muted("El filtro abarca las versiones de cada producto. Consulta el aviso para verificar las versiones afectadas."))
 }
 
 fn advisories_panel(monitor: &Monitor, colors: Palette, controls: &ControlFrame) -> Stateful<Div> {
@@ -406,7 +406,7 @@ fn advisories_panel(monitor: &Monitor, colors: Palette, controls: &ControlFrame)
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Selecciona tus sistemas de producción"),
+                        .child("Selecciona tus productos de producción"),
                 )
                 .child(controls.button(
                     Action::OpenSettings,

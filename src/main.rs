@@ -155,7 +155,7 @@ impl Monitor {
             let message = match count {
                 Some(count) => format!("Monitor CVE · {count} avisos críticos"),
                 None if self.prefs.systems.is_empty() => {
-                    "Monitor CVE · Selecciona tus sistemas".into()
+                    "Monitor CVE · Selecciona tus productos".into()
                 }
                 None => "Monitor CVE · Sin datos".into(),
             };
@@ -184,7 +184,7 @@ impl Monitor {
             (true, count) => format!("{count} avisos críticos"),
         };
         let empty_message = if !configured {
-            Some("Selecciona tus sistemas de producción para ver sus avisos.")
+            Some("Selecciona tus productos de producción para ver sus avisos.")
         } else if self.snapshot.is_none() {
             Some("Los avisos aparecerán tras una consulta al NIST.")
         } else if total == 0 {
@@ -319,7 +319,8 @@ fn refresh(cx: &mut App) {
     let sha = monitor
         .snapshot
         .as_ref()
-        .map(|snapshot| snapshot.sha256.clone());
+        .and_then(Snapshot::reusable_sha)
+        .map(str::to_owned);
     let path = monitor.dir.join("recent.json");
     monitor.update_tray();
     cx.refresh_windows();

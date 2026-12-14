@@ -19,13 +19,17 @@ pub enum System {
     LinuxKernel,
     MacOs,
     FreeBsd,
+    DotNet,
+    Iis,
 }
 
 impl System {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::WindowsServer,
         Self::Windows11,
         Self::Windows10,
+        Self::DotNet,
+        Self::Iis,
         Self::Ubuntu,
         Self::Debian,
         Self::RedHat,
@@ -57,6 +61,8 @@ impl System {
             Self::LinuxKernel => "Kernel de Linux",
             Self::MacOs => "macOS",
             Self::FreeBsd => "FreeBSD",
+            Self::DotNet => ".NET (Framework y ASP.NET)",
+            Self::Iis => "Microsoft IIS",
         }
     }
 
@@ -74,6 +80,16 @@ impl System {
             }
             ("o", "microsoft", "windows_11") => Some(Self::Windows11),
             ("o", "microsoft", "windows_10") => Some(Self::Windows10),
+            (
+                "a",
+                "microsoft",
+                ".net" | ".net_core" | ".net_framework" | "asp.net" | "asp.net_core",
+            ) => Some(Self::DotNet),
+            (
+                "a",
+                "microsoft",
+                "iis" | "internet_information_server" | "internet_information_services",
+            ) => Some(Self::Iis),
             ("o" | "a", "canonical", "ubuntu_linux") => Some(Self::Ubuntu),
             ("o" | "a", "debian", "debian_linux") => Some(Self::Debian),
             ("o" | "a", "redhat", "enterprise_linux") => Some(Self::RedHat),
@@ -103,13 +119,38 @@ impl System {
     pub fn from_affected_product(vendor: &str, product: &str) -> Option<Self> {
         let vendor = vendor.trim().to_ascii_lowercase();
         let product = product.trim().to_ascii_lowercase();
-        match (vendor.as_str(), product.as_str()) {
+        let name = if vendor == "microsoft" {
+            product.strip_prefix("microsoft ").unwrap_or(&product)
+        } else {
+            &product
+        };
+        match (vendor.as_str(), name) {
             ("microsoft", "windows server") => Some(Self::WindowsServer),
             ("microsoft", name) if name.starts_with("windows server ") => Some(Self::WindowsServer),
             ("microsoft", "windows 11") => Some(Self::Windows11),
             ("microsoft", name) if name.starts_with("windows 11 ") => Some(Self::Windows11),
             ("microsoft", "windows 10") => Some(Self::Windows10),
             ("microsoft", name) if name.starts_with("windows 10 ") => Some(Self::Windows10),
+            ("microsoft", ".net" | "asp.net") => Some(Self::DotNet),
+            ("microsoft", name) if name.starts_with(".net ") || name.starts_with("asp.net ") => {
+                Some(Self::DotNet)
+            }
+            ("microsoft", name)
+                if [
+                    "iis",
+                    "internet information services",
+                    "internet information server",
+                ]
+                .iter()
+                .any(|alias| {
+                    name.strip_prefix("windows ")
+                        .unwrap_or(name)
+                        .strip_prefix(alias)
+                        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(' '))
+                }) =>
+            {
+                Some(Self::Iis)
+            }
             ("canonical" | "ubuntu", "ubuntu" | "ubuntu linux") => Some(Self::Ubuntu),
             ("debian", "debian" | "debian linux" | "debian gnu/linux") => Some(Self::Debian),
             ("red hat" | "redhat", "red hat enterprise linux") => Some(Self::RedHat),

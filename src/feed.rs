@@ -8,14 +8,23 @@ use std::{collections::BTreeSet, io::Read, time::Duration};
 
 const BASE: &str = "https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-recent";
 const MAX_JSON_SIZE: u64 = 96 * 1024 * 1024;
+const CLASSIFICATION_VERSION: u32 = 1;
 pub const INTERVAL_MINUTES: u64 = 60;
 pub const INTERVAL: Duration = Duration::from_secs(INTERVAL_MINUTES * 60);
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Snapshot {
-    pub sha256: String,
+    sha256: String,
     pub updated: DateTime<Utc>,
     pub advisories: Vec<Advisory>,
+    #[serde(default)]
+    classification_version: u32,
+}
+
+impl Snapshot {
+    pub fn reusable_sha(&self) -> Option<&str> {
+        (self.classification_version == CLASSIFICATION_VERSION).then_some(self.sha256.as_str())
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -101,6 +110,7 @@ impl Source {
             sha256,
             updated,
             advisories,
+            classification_version: CLASSIFICATION_VERSION,
         }))
     }
 }
@@ -161,7 +171,10 @@ impl Cve {
             .flat_map(|source| &source.affected_data)
             .filter(|product| product.is_affected())
             .flat_map(AffectedProduct::systems);
-        let systems: BTreeSet<_> = cpe_systems.chain(published_systems).collect();
+        let mut systems: BTreeSet<_> = cpe_systems.chain(published_systems).collect();
+        if self.describes_windows_iis(&systems) {
+            systems.insert(System::Iis);
+        }
         if systems.is_empty() {
             return None;
         }
@@ -184,6 +197,25 @@ impl Cve {
             cvss: cvss.to_owned(),
             systems,
             summary,
+        })
+    }
+
+    fn describes_windows_iis(&self, systems: &BTreeSet<System>) -> bool {
+        // Microsoft may list only the Windows releases that receive the IIS fix.
+        systems.iter().any(|system| {
+            matches!(
+                system,
+                System::WindowsServer | System::Windows10 | System::Windows11
+            )
+        }) && self.descriptions.iter().any(|description| {
+            if description.lang != "en" {
+                return false;
+            }
+            let opening = description.value.split(". ").next().unwrap_or_default();
+            let opening = opening.trim_start().to_ascii_lowercase();
+            opening.starts_with("windows iis server ")
+                || opening.starts_with("windows internet information services ")
+                || opening.contains(" in windows internet information services ")
         })
     }
 }
@@ -402,5 +434,91 @@ mod tests {
             cve.into_advisory().unwrap().systems,
             BTreeSet::from([System::WindowsServer, System::LinuxKernel])
         );
+    }
+
+    #[test]
+    fn recognizes_dotnet_and_iis_cpes_without_selecting_the_host_os() {
+        for (product, expected) in [
+            (".net", System::DotNet),
+            (".net_core", System::DotNet),
+            (".net_framework", System::DotNet),
+            ("asp.net_core", System::DotNet),
+            ("internet_information_services", System::Iis),
+            ("internet_information_server", System::Iis),
+            ("iis", System::Iis),
+        ] {
+            let mut value = fixture();
+            value["configurations"][0]["nodes"][0]["cpeMatch"] = json!([
+                {"criteria": format!("cpe:2.3:a:microsoft:{product}:*:*:*:*:*:*:*:*"), "vulnerable": true},
+                {"criteria": "cpe:2.3:o:microsoft:windows_server_2022:*:*:*:*:*:*:*:*", "vulnerable": false}
+            ]);
+            let cve: Cve = serde_json::from_value(value).unwrap();
+            assert_eq!(
+                cve.into_advisory().unwrap().systems,
+                BTreeSet::from([expected])
+            );
+        }
+    }
+
+    #[test]
+    fn recognizes_dotnet_and_iis_by_affected_product_name() {
+        for (product, expected) in [
+            (".NET 8.0 runtime", System::DotNet),
+            (".NET Core 3.1", System::DotNet),
+            ("Microsoft .NET Framework 4.8", System::DotNet),
+            ("ASP.NET Core 9.0", System::DotNet),
+            ("Internet Information Services (IIS) 10.0", System::Iis),
+        ] {
+            let mut value = fixture();
+            value.as_object_mut().unwrap().remove("configurations");
+            value["affected"] = json!([{"affectedData": [
+                {"vendor": "Microsoft", "product": product, "defaultStatus": "affected"}
+            ]}]);
+            let cve: Cve = serde_json::from_value(value).unwrap();
+            assert_eq!(
+                cve.into_advisory().unwrap().systems,
+                BTreeSet::from([expected])
+            );
+        }
+    }
+
+    #[test]
+    fn recognizes_iis_when_microsoft_lists_only_affected_windows_versions() {
+        let mut value = fixture();
+        value.as_object_mut().unwrap().remove("configurations");
+        value["affected"] = json!([{"affectedData": [
+            {"vendor": "Microsoft", "product": "Windows Server 2025", "defaultStatus": "affected"}
+        ]}]);
+        for (description, expected) in [
+            (
+                "A vulnerability in Windows Internet Information Services affects the server.",
+                BTreeSet::from([System::WindowsServer, System::Iis]),
+            ),
+            (
+                "Windows IIS Server Elevation of Privilege Vulnerability",
+                BTreeSet::from([System::WindowsServer, System::Iis]),
+            ),
+            (
+                "A Windows vulnerability affects the server. See guidance for deployments in Windows Internet Information Services environments.",
+                BTreeSet::from([System::WindowsServer]),
+            ),
+        ] {
+            value["descriptions"][0]["value"] = json!(description);
+            let cve: Cve = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(cve.into_advisory().unwrap().systems, expected);
+        }
+    }
+
+    #[test]
+    fn reloads_legacy_snapshots_even_if_the_feed_hash_has_not_changed() {
+        let cached = json!({
+            "sha256": "example",
+            "updated": "2026-12-14T00:00:00Z",
+            "advisories": []
+        });
+        let mut snapshot: Snapshot = serde_json::from_value(cached).unwrap();
+        assert_eq!(snapshot.reusable_sha(), None);
+        snapshot.classification_version = CLASSIFICATION_VERSION;
+        assert_eq!(snapshot.reusable_sha(), Some("example"));
     }
 }
