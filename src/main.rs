@@ -10,7 +10,7 @@ mod tray_preview;
 mod ui;
 
 use anyhow::Result;
-use catalog::{Preferences, System};
+use catalog::{Preferences, SeverityFilter, System};
 use chrono::{DateTime, Local, Utc};
 use feed::{Advisory, Snapshot, Source};
 use gpui::{
@@ -127,7 +127,18 @@ impl Monitor {
         self.snapshot
             .iter()
             .flat_map(|snapshot| &snapshot.advisories)
-            .filter(|advisory| !advisory.systems.is_disjoint(&self.prefs.systems))
+            .filter(|advisory| {
+                self.prefs.severities.matches(advisory.score)
+                    && !advisory.systems.is_disjoint(&self.prefs.systems)
+            })
+    }
+
+    fn outdated_severity_cache(&self) -> bool {
+        self.prefs.severities.includes_noncritical()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.reusable_sha().is_none())
     }
 
     fn is_unread(&self, advisory: &Advisory) -> bool {
@@ -153,7 +164,10 @@ impl Monitor {
             let count = (!self.prefs.systems.is_empty() && self.snapshot.is_some())
                 .then(|| self.matching().count());
             let message = match count {
-                Some(count) => format!("Monitor CVE · {count} avisos críticos"),
+                Some(count) => format!(
+                    "Monitor CVE · {count} avisos · {}",
+                    self.prefs.severities.label()
+                ),
                 None if self.prefs.systems.is_empty() => {
                     "Monitor CVE · Selecciona tus productos".into()
                 }
@@ -179,16 +193,20 @@ impl Monitor {
         let configured = !self.prefs.systems.is_empty();
         let total = self.matching().count();
         let title = match (configured && self.snapshot.is_some(), total) {
-            (false, _) => "Avisos críticos".into(),
-            (true, 1) => "1 aviso crítico".into(),
-            (true, count) => format!("{count} avisos críticos"),
+            (false, _) => "Avisos".into(),
+            (true, 1) => format!("1 aviso · {}", self.prefs.severities.label()),
+            (true, count) => format!("{count} avisos · {}", self.prefs.severities.label()),
         };
         let empty_message = if !configured {
             Some("Selecciona tus productos de producción para ver sus avisos.")
+        } else if self.prefs.severities.is_empty() {
+            Some("Marca al menos una severidad en Configuración.")
         } else if self.snapshot.is_none() {
             Some("Los avisos aparecerán tras una consulta al NIST.")
+        } else if total == 0 && self.outdated_severity_cache() {
+            Some("Actualiza el feed del NIST para cargar las severidades seleccionadas.")
         } else if total == 0 {
-            Some("El feed reciente no tiene avisos críticos para tu selección.")
+            Some("El feed reciente no tiene avisos para tu selección.")
         } else {
             None
         };
@@ -215,6 +233,7 @@ impl Monitor {
                 };
                 PreviewRow {
                     headline: format!("{} · CVSS {score}", advisory.id),
+                    severity: SeverityFilter::from_score(advisory.score),
                     systems,
                     summary,
                     unread: self.is_unread(advisory),
@@ -223,7 +242,11 @@ impl Monitor {
             .collect();
         Preview {
             title,
-            status: self.status(),
+            status: if self.outdated_severity_cache() && total > 0 {
+                "Resultados parciales hasta actualizar el feed del NIST.".into()
+            } else {
+                self.status()
+            },
             rows,
             empty_message,
             total,
@@ -283,12 +306,21 @@ fn mark_visible_advisories_read(cx: &mut App) {
 }
 
 fn toggle_system(system: System, cx: &mut App) {
-    let monitor = cx.global_mut::<Monitor>();
-    let mut systems = monitor.prefs.systems.clone();
-    if !systems.remove(&system) {
-        systems.insert(system);
+    let mut prefs = cx.global::<Monitor>().prefs.clone();
+    if !prefs.systems.remove(&system) {
+        prefs.systems.insert(system);
     }
-    let prefs = Preferences { systems };
+    save_preferences(prefs, cx);
+}
+
+fn toggle_severity(severity: SeverityFilter, cx: &mut App) {
+    let mut prefs = cx.global::<Monitor>().prefs.clone();
+    prefs.severities.toggle(severity);
+    save_preferences(prefs, cx);
+}
+
+fn save_preferences(prefs: Preferences, cx: &mut App) {
+    let monitor = cx.global_mut::<Monitor>();
     match store::write(&monitor.dir.join("settings.json"), &prefs) {
         Ok(()) => {
             if monitor.prefs.systems.is_empty()

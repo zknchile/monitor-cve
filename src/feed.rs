@@ -8,7 +8,7 @@ use std::{collections::BTreeSet, io::Read, time::Duration};
 
 const BASE: &str = "https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-recent";
 const MAX_JSON_SIZE: u64 = 96 * 1024 * 1024;
-const CLASSIFICATION_VERSION: u32 = 1;
+const CLASSIFICATION_VERSION: u32 = 2;
 pub const INTERVAL_MINUTES: u64 = 60;
 pub const INTERVAL: Duration = Duration::from_secs(INTERVAL_MINUTES * 60);
 
@@ -153,9 +153,6 @@ impl Cve {
             return None;
         }
         let (cvss, score) = self.metrics.score()?;
-        if !(9.0..=10.0).contains(&score) {
-            return None;
-        }
         let cpe_systems = self
             .configurations
             .iter()
@@ -402,12 +399,13 @@ mod tests {
     }
 
     #[test]
-    fn excludes_cves_below_critical_using_the_newest_cvss_version() {
+    fn retains_cves_below_critical_using_the_newest_cvss_version() {
         let mut value = fixture();
         value["metrics"]["cvssMetricV40"] =
             json!([{"type": "Secondary", "cvssData": {"baseScore": 8.9}}]);
         let cve: Cve = serde_json::from_value(value).unwrap();
-        assert!(cve.into_advisory().is_none());
+        let advisory = cve.into_advisory().unwrap();
+        assert_eq!((advisory.cvss.as_str(), advisory.score), ("4.0", 8.9));
     }
 
     #[test]
@@ -517,6 +515,8 @@ mod tests {
             "advisories": []
         });
         let mut snapshot: Snapshot = serde_json::from_value(cached).unwrap();
+        assert_eq!(snapshot.reusable_sha(), None);
+        snapshot.classification_version = 1;
         assert_eq!(snapshot.reusable_sha(), None);
         snapshot.classification_version = CLASSIFICATION_VERSION;
         assert_eq!(snapshot.reusable_sha(), Some("example"));

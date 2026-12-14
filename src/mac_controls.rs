@@ -1,5 +1,5 @@
 use crate::{
-    catalog::System,
+    catalog::{SeverityFilter, System},
     mac_appearance::{Panel, appkit_view},
 };
 use async_channel::Sender;
@@ -26,6 +26,7 @@ pub enum Action {
     ManageLogin,
     ToggleLogin,
     ToggleSystem(System),
+    ToggleSeverity(SeverityFilter),
     Advisory(String),
 }
 
@@ -93,15 +94,10 @@ impl ControlFrame {
             .flex_shrink_0()
     }
 
-    pub fn checkbox(&self, system: System, checked: bool) -> Canvas<()> {
-        self.place(
-            Action::ToggleSystem(system),
-            system.label().into(),
-            Style::Check { checked },
-            true,
-        )
-        .w_full()
-        .h(px(30.))
+    pub fn checkbox(&self, action: Action, title: &str, checked: bool) -> Canvas<()> {
+        self.place(action, title.into(), Style::Check { checked }, true)
+            .w_full()
+            .h(px(30.))
     }
 
     fn place(&self, action: Action, title: String, style: Style, enabled: bool) -> Canvas<()> {

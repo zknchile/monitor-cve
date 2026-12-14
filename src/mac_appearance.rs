@@ -1,3 +1,4 @@
+use crate::catalog::SeverityFilter;
 use std::cell::Cell;
 
 use async_channel::Sender;
@@ -20,6 +21,14 @@ pub const HEADER_HEIGHT: f32 = 48.;
 pub const HEADER_INSET: f32 = 24.;
 pub const NEW_BADGE_TEXT: &str = "NEW";
 pub const NEW_BADGE_COLOR: u32 = 0x6246c8;
+
+pub fn severity_badge_color(severity: SeverityFilter) -> Option<u32> {
+    match severity {
+        SeverityFilter::Critical => Some(0xb42b25),
+        SeverityFilter::High => Some(0xa34710),
+        _ => None,
+    }
+}
 
 pub fn appkit_view(window: &Window) -> Option<&NSView> {
     let _ = MainThreadMarker::new()?;

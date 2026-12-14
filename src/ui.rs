@@ -1,13 +1,13 @@
 use crate::{
     Monitor,
-    catalog::System,
+    catalog::{SeverityFilter, System},
     feed::Advisory,
     mac_appearance::{
         GlassNavigation, HEADER_HEIGHT, HEADER_INSET, NEW_BADGE_COLOR, NEW_BADGE_TEXT, Palette,
-        Panel, attach_window_material,
+        Panel, attach_window_material, severity_badge_color,
     },
     mac_controls::{Action, ControlFrame, Controls},
-    mark_visible_advisories_read, refresh, startup, toggle_system,
+    mark_visible_advisories_read, refresh, startup, toggle_severity, toggle_system,
 };
 use chrono::Local;
 use gpui::{
@@ -148,6 +148,7 @@ impl Dashboard {
                 cx.notify();
             }
             Action::ToggleSystem(system) => toggle_system(system, cx),
+            Action::ToggleSeverity(severity) => toggle_severity(severity, cx),
             Action::Advisory(url) => cx.open_url(&url),
         }
     }
@@ -356,17 +357,40 @@ fn settings_panel(
     colors: Palette,
     controls: &ControlFrame,
 ) -> Stateful<Div> {
-    let systems = System::ALL
-        .iter()
-        .map(|&system| controls.checkbox(system, monitor.prefs.systems.contains(&system)));
+    let systems = System::ALL.into_iter().map(|system| {
+        controls.checkbox(
+            Action::ToggleSystem(system),
+            system.label(),
+            monitor.prefs.systems.contains(&system),
+        )
+    });
+    let severities = [SeverityFilter::All]
+        .into_iter()
+        .chain(SeverityFilter::LEVELS)
+        .map(|severity| {
+            controls
+                .checkbox(
+                    Action::ToggleSeverity(severity),
+                    severity.label(),
+                    monitor.prefs.severities.contains(severity),
+                )
+                .w(px(84.))
+                .flex_shrink_0()
+        });
     scroll_panel("settings-panel")
-        .child(startup_panel)
-        .child(title("Productos de producción"))
-        .child(colors.muted("Marca los sistemas operativos y componentes que quieres vigilar. Los cambios se guardan al instante."))
         .when_some(monitor.prefs_error.clone(), |panel, error| {
             panel.child(div().rounded_md().bg(colors.critical_fill).text_color(colors.critical)
                 .text_sm().p_3().child(error))
         })
+        .child(title("Severidad"))
+        .child(
+            colors.card().gap_2()
+                .child(div().flex().flex_wrap().gap_1().children(severities))
+                .child(colors.muted("Puedes marcar varias severidades.")),
+        )
+        .child(startup_panel)
+        .child(title("Productos de producción"))
+        .child(colors.muted("Marca los sistemas operativos y componentes que quieres vigilar. Los cambios se guardan al instante."))
         .child(colors.card().child(div().grid().grid_cols(2).gap_x_6().gap_y_1().children(systems)))
         .child(colors.muted("El filtro abarca las versiones de cada producto. Consulta el aviso para verificar las versiones afectadas."))
 }
@@ -374,8 +398,8 @@ fn settings_panel(
 fn advisories_panel(monitor: &Monitor, colors: Palette, controls: &ControlFrame) -> Stateful<Div> {
     let count = monitor.matching().count();
     let title_text = match count {
-        1 => "1 aviso crítico".to_owned(),
-        count => format!("{count} avisos críticos"),
+        1 => "1 aviso".to_owned(),
+        count => format!("{count} avisos"),
     };
     let unread = monitor.unread_count();
     let panel = scroll_panel("advisories-panel")
@@ -396,7 +420,10 @@ fn advisories_panel(monitor: &Monitor, colors: Palette, controls: &ControlFrame)
                     ))
                 }),
         )
-        .child(colors.muted("CVSS de 9,0 a 10,0 · Nuevos primero, luego por gravedad y fecha"));
+        .child(colors.muted(format!(
+            "{} · Nuevos primero, luego por gravedad y fecha",
+            monitor.prefs.severities.label(),
+        )));
     if monitor.prefs.systems.is_empty() {
         return panel.child(
             colors
@@ -417,9 +444,14 @@ fn advisories_panel(monitor: &Monitor, colors: Palette, controls: &ControlFrame)
                 )),
         );
     }
+    let panel = panel.when(monitor.outdated_severity_cache(), |panel| {
+        panel.child(colors.muted("Actualiza el feed del NIST para obtener todas las severidades."))
+    });
     if count == 0 {
-        let message = if monitor.snapshot.is_some() {
-            "El feed reciente del NIST no registra avisos críticos para tu selección."
+        let message = if monitor.prefs.severities.is_empty() {
+            "Marca al menos una severidad en Configuración."
+        } else if monitor.snapshot.is_some() {
+            "No hay avisos en los datos descargados para tu selección."
         } else if monitor.fetching {
             "Buscando avisos para tu selección…"
         } else {
@@ -458,6 +490,14 @@ fn advisory_card(
         .with_timezone(&Local)
         .format("%d/%m/%Y");
     let score = format!("{:.1}", advisory.score).replace('.', ",");
+    let severity = SeverityFilter::from_score(advisory.score);
+    let badge_color = severity.and_then(severity_badge_color);
+    let score_label = format!("{score} · CVSS {}", advisory.cvss);
+    let badge_label = if let Some(level) = severity {
+        format!("{} · {score_label}", level.label())
+    } else {
+        score_label
+    };
     colors
         .card()
         .gap_2()
@@ -500,10 +540,14 @@ fn advisory_card(
                         .px_2()
                         .py_1()
                         .text_xs()
-                        .bg(colors.critical_fill)
-                        .text_color(colors.critical)
+                        .bg(badge_color.map_or(colors.control, rgb))
+                        .text_color(if badge_color.is_some() {
+                            rgb(0xffffff)
+                        } else {
+                            colors.label
+                        })
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("{score} · CVSS {}", advisory.cvss)),
+                        .child(badge_label),
                 ),
         )
         .child(colors.muted(format!("{systems}  ·  {published}")))

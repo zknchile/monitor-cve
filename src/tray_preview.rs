@@ -1,6 +1,7 @@
 use crate::{
     PanelRequest,
-    mac_appearance::{NEW_BADGE_COLOR, NEW_BADGE_TEXT},
+    catalog::SeverityFilter,
+    mac_appearance::{NEW_BADGE_COLOR, NEW_BADGE_TEXT, severity_badge_color},
 };
 use async_channel::Sender;
 use gpui::rgb;
@@ -14,10 +15,13 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-pub const MAX_ROWS: usize = 4;
+pub const MAX_ROWS: usize = 8;
 const WIDTH: f64 = 368.;
 const INSET: f64 = 18.;
 const ROW_HEIGHT: f64 = 78.;
+const SEVERITY_BADGE_WIDTH: f64 = 62.;
+const NEW_BADGE_WIDTH: f64 = 42.;
+const BADGE_GAP: f64 = 8.;
 
 pub struct Preview {
     pub title: String,
@@ -30,6 +34,7 @@ pub struct Preview {
 
 pub struct PreviewRow {
     pub headline: String,
+    pub severity: Option<SeverityFilter>,
     pub systems: String,
     pub summary: String,
     pub unread: bool,
@@ -108,40 +113,30 @@ impl TrayPreview {
 
         for (index, row) in data.rows.iter().enumerate() {
             let top = 73. + index as f64 * ROW_HEIGHT;
-            let headline = label(mtm, &row.headline, 13., true, false);
-            headline.setFrame(rect(
-                INSET,
-                top + 4.,
-                width - if row.unread { 50. } else { 0. },
-                18.,
-                height,
-            ));
-            view.addSubview(&headline);
+            let mut right = WIDTH - INSET;
             if row.unread {
-                let badge_x = WIDTH - INSET - 42.;
-                let background = NSBox::initWithFrame(
-                    NSBox::alloc(mtm),
-                    rect(badge_x, top + 3., 42., 20., height),
+                right -= NEW_BADGE_WIDTH;
+                badge(
+                    view,
+                    NEW_BADGE_TEXT,
+                    Some(NEW_BADGE_COLOR),
+                    rect(right, top + 3., NEW_BADGE_WIDTH, 20., height),
                 );
-                background.setBoxType(NSBoxType::Custom);
-                background.setTitlePosition(NSTitlePosition::NoTitle);
-                background.setBorderWidth(0.);
-                background.setCornerRadius(6.);
-                let fill = rgb(NEW_BADGE_COLOR);
-                background.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
-                    fill.r.into(),
-                    fill.g.into(),
-                    fill.b.into(),
-                    1.,
-                ));
-                view.addSubview(&background);
-
-                let unread = label(mtm, NEW_BADGE_TEXT, 11., true, false);
-                unread.setAlignment(NSTextAlignment::Center);
-                unread.setTextColor(Some(&NSColor::whiteColor()));
-                unread.setFrame(rect(badge_x, top + 6., 42., 14., height));
-                view.addSubview(&unread);
+                right -= BADGE_GAP;
             }
+            if let Some(severity) = row.severity {
+                right -= SEVERITY_BADGE_WIDTH;
+                badge(
+                    view,
+                    severity.label(),
+                    severity_badge_color(severity),
+                    rect(right, top + 3., SEVERITY_BADGE_WIDTH, 20., height),
+                );
+                right -= BADGE_GAP;
+            }
+            let headline = label(mtm, &row.headline, 13., true, false);
+            headline.setFrame(rect(INSET, top + 4., right - INSET, 18., height));
+            view.addSubview(&headline);
             let systems = label(mtm, &row.systems, 11., false, true);
             systems.setFrame(rect(INSET, top + 24., width, 15., height));
             view.addSubview(&systems);
@@ -202,6 +197,34 @@ impl TrayPreview {
 
         self.popover.setContentSize(size);
     }
+}
+
+fn badge(view: &NSView, text: &str, color: Option<u32>, frame: NSRect) {
+    let mtm = view.mtm();
+    let background = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
+    background.setBoxType(NSBoxType::Custom);
+    background.setTitlePosition(NSTitlePosition::NoTitle);
+    background.setBorderWidth(0.);
+    background.setCornerRadius(6.);
+    let fill = if let Some(color) = color {
+        let fill = rgb(color);
+        NSColor::colorWithSRGBRed_green_blue_alpha(fill.r.into(), fill.g.into(), fill.b.into(), 1.)
+    } else {
+        NSColor::controlBackgroundColor()
+    };
+    background.setFillColor(&fill);
+    view.addSubview(&background);
+
+    let text = label(mtm, text, 11., true, false);
+    text.setAlignment(NSTextAlignment::Center);
+    if color.is_some() {
+        text.setTextColor(Some(&NSColor::whiteColor()));
+    }
+    text.setFrame(NSRect::new(
+        NSPoint::new(frame.origin.x, frame.origin.y + 3.),
+        NSSize::new(frame.size.width, 14.),
+    ));
+    view.addSubview(&text);
 }
 
 fn label(

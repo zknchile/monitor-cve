@@ -177,7 +177,199 @@ impl System {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeverityFilter {
+    All,
+    Critical,
+    High,
+    Medium,
+    Low,
+    None,
+}
+
+impl SeverityFilter {
+    pub const LEVELS: [Self; 5] = [
+        Self::Critical,
+        Self::High,
+        Self::Medium,
+        Self::Low,
+        Self::None,
+    ];
+
+    pub fn from_score(score: f32) -> Option<Self> {
+        Self::LEVELS.into_iter().find(|level| level.matches(score))
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Todas",
+            Self::Critical => "Crítica",
+            Self::High => "Alta",
+            Self::Medium => "Media",
+            Self::Low => "Baja",
+            Self::None => "CVSS 0",
+        }
+    }
+
+    pub fn matches(self, score: f32) -> bool {
+        match self {
+            Self::All => (0.0..=10.0).contains(&score),
+            Self::Critical => (9.0..=10.0).contains(&score),
+            Self::High => (7.0..9.0).contains(&score),
+            Self::Medium => (4.0..7.0).contains(&score),
+            Self::Low => score > 0.0 && score < 4.0,
+            Self::None => score == 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(from = "StoredSeveritySelection")]
+pub struct SeveritySelection(BTreeSet<SeverityFilter>);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredSeveritySelection {
+    Multiple(BTreeSet<SeverityFilter>),
+    Single(SeverityFilter),
+}
+
+impl From<StoredSeveritySelection> for SeveritySelection {
+    fn from(stored: StoredSeveritySelection) -> Self {
+        let levels = match stored {
+            StoredSeveritySelection::Multiple(levels) => levels,
+            StoredSeveritySelection::Single(level) => BTreeSet::from([level]),
+        };
+        if levels.contains(&SeverityFilter::All) {
+            Self(BTreeSet::from(SeverityFilter::LEVELS))
+        } else {
+            Self(levels)
+        }
+    }
+}
+
+impl Default for SeveritySelection {
+    fn default() -> Self {
+        Self(BTreeSet::from([SeverityFilter::Critical]))
+    }
+}
+
+impl SeveritySelection {
+    pub fn contains(&self, level: SeverityFilter) -> bool {
+        match level {
+            SeverityFilter::All => self.0.len() == SeverityFilter::LEVELS.len(),
+            _ => self.0.contains(&level),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn includes_noncritical(&self) -> bool {
+        self.0
+            .iter()
+            .any(|&level| level != SeverityFilter::Critical)
+    }
+
+    pub fn toggle(&mut self, level: SeverityFilter) {
+        if level == SeverityFilter::All {
+            if self.contains(SeverityFilter::All) {
+                self.0.clear();
+            } else {
+                self.0.extend(SeverityFilter::LEVELS);
+            }
+        } else if !self.0.remove(&level) {
+            self.0.insert(level);
+        }
+    }
+
+    pub fn matches(&self, score: f32) -> bool {
+        self.0.iter().any(|level| level.matches(score))
+    }
+
+    pub fn label(&self) -> String {
+        if self.is_empty() {
+            "Sin selección".into()
+        } else if self.contains(SeverityFilter::All) {
+            SeverityFilter::All.label().into()
+        } else {
+            self.0
+                .iter()
+                .map(|level| level.label())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Preferences {
     pub systems: BTreeSet<System>,
+    #[serde(default, alias = "severity")]
+    pub severities: SeveritySelection,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn severity_levels_match_the_cvss_boundaries() {
+        use SeverityFilter::*;
+
+        for (score, expected) in [
+            (0.0, None),
+            (0.1, Low),
+            (3.9, Low),
+            (4.0, Medium),
+            (6.9, Medium),
+            (7.0, High),
+            (8.9, High),
+            (9.0, Critical),
+            (10.0, Critical),
+        ] {
+            assert_eq!(SeverityFilter::from_score(score), Some(expected));
+        }
+    }
+
+    #[test]
+    fn severity_preserves_legacy_preferences_and_round_trips() {
+        use SeverityFilter::*;
+
+        let default: Preferences = serde_json::from_str(r#"{"systems":["ubuntu"]}"#).unwrap();
+        assert_eq!(default.severities, SeveritySelection::default());
+        let all: Preferences =
+            serde_json::from_str(r#"{"systems":["ubuntu"],"severity":"all"}"#).unwrap();
+        assert!(all.severities.contains(All));
+        let mut prefs: Preferences =
+            serde_json::from_str(r#"{"systems":["ubuntu"],"severity":"high"}"#).unwrap();
+        assert_eq!(prefs.severities.0, BTreeSet::from([High]));
+        prefs.severities.toggle(Critical);
+        let restored: Preferences =
+            serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(restored.severities.0, BTreeSet::from([Critical, High]));
+        assert_eq!(restored.systems, BTreeSet::from([System::Ubuntu]));
+        assert!(restored.severities.matches(9.1));
+        assert!(restored.severities.matches(8.0));
+        assert!(!restored.severities.matches(6.9));
+    }
+
+    #[test]
+    fn toggles_all_levels_and_allows_an_empty_selection() {
+        use SeverityFilter::*;
+
+        let mut selected = SeveritySelection::default();
+        selected.toggle(All);
+        assert!(selected.contains(All));
+        selected.toggle(High);
+        assert!(!selected.contains(All));
+        assert!(!selected.matches(7.0));
+        assert!(selected.matches(9.0));
+        selected.toggle(All);
+        selected.toggle(All);
+        assert!(selected.is_empty());
+        assert!(!selected.matches(9.0));
+    }
 }

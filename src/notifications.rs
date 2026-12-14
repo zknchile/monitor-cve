@@ -1,4 +1,8 @@
-use crate::{PanelRequest, catalog::System, feed::Advisory};
+use crate::{
+    PanelRequest,
+    catalog::{SeverityFilter, System},
+    feed::Advisory,
+};
 use async_channel::Sender;
 use block2::{DynBlock, RcBlock};
 use objc2::{
@@ -247,7 +251,10 @@ fn discover<'a>(
 ) -> (BTreeSet<String>, Vec<&'a Advisory>) {
     let mut next = seen.cloned().unwrap_or_default();
     let mut new = Vec::new();
-    for advisory in advisories {
+    for advisory in advisories
+        .iter()
+        .filter(|advisory| SeverityFilter::Critical.matches(advisory.score))
+    {
         if next.insert(advisory.id.clone())
             && seen.is_some()
             && !advisory.systems.is_disjoint(selected)
@@ -294,7 +301,11 @@ mod tests {
         let already_seen = advisory(1001, System::Ubuntu);
         let matching = advisory(1002, System::Ubuntu);
         let other = advisory(1003, System::MacOs);
-        let update = [already_seen, matching.clone(), other, matching];
+        let high = Advisory {
+            score: 8.9,
+            ..advisory(1004, System::Ubuntu)
+        };
+        let update = [already_seen, matching.clone(), other, matching, high];
 
         let (seen, new) = discover(Some(&seen), &update, &selected);
         assert_eq!(
@@ -303,6 +314,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["CVE-2099-1002"]
         );
+        assert!(!seen.contains("CVE-2099-1004"));
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("seen-critical.json");
