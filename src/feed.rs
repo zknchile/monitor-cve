@@ -52,7 +52,11 @@ impl Source {
         let config = ureq::Agent::config_builder()
             .https_only(true)
             .timeout_global(Some(Duration::from_secs(45)))
-            .user_agent("Monitor-CVE/0.1 (macOS)")
+            .user_agent(concat!(
+                "Monitor-CVE/",
+                env!("CARGO_PKG_VERSION"),
+                " (macOS)"
+            ))
             .build();
         Self {
             http: config.into(),
