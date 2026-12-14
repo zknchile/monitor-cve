@@ -1,0 +1,492 @@
+mod catalog;
+mod feed;
+mod mac_appearance;
+mod mac_controls;
+mod notifications;
+mod startup;
+mod store;
+mod tray;
+mod tray_preview;
+mod ui;
+
+use anyhow::Result;
+use catalog::{Preferences, System};
+use chrono::{DateTime, Local, Utc};
+use feed::{Advisory, Snapshot, Source};
+use gpui::{
+    App, AppContext, Application, Bounds, Global, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowHandle, WindowOptions, px, size,
+};
+use notifications::{History, Notifications};
+use std::{path::PathBuf, sync::Arc};
+use tray::{Tray, TrayClick};
+use tray_preview::{MAX_ROWS, Preview, PreviewRow};
+use ui::Dashboard;
+
+#[derive(PartialEq, Eq)]
+enum PanelRequest {
+    Open,
+    Advisories,
+    ExpandPreview,
+    TrayClick(TrayClick),
+    TrayOptions,
+    Quit,
+}
+
+struct Monitor {
+    dir: PathBuf,
+    prefs: Preferences,
+    snapshot: Option<Snapshot>,
+    source: Arc<Source>,
+    tray: Option<Tray>,
+    notifications: Option<Notifications>,
+    history: Option<History>,
+    history_save_failed: bool,
+    window: Option<WindowHandle<Dashboard>>,
+    checked: Option<DateTime<Utc>>,
+    fetching: bool,
+    refresh_error: bool,
+    prefs_error: Option<String>,
+}
+
+impl Global for Monitor {}
+
+impl Monitor {
+    fn load(tray: Option<Tray>, notifications: Option<Notifications>) -> Result<Self> {
+        let dir = store::data_dir()?;
+        let (prefs, prefs_error) = match store::read(&dir.join("settings.json")) {
+            Ok(prefs) => (prefs.unwrap_or_default(), None),
+            Err(error) => {
+                eprintln!("{error:#}");
+                (
+                    Preferences::default(),
+                    Some("No se pudo leer la selección guardada.".into()),
+                )
+            }
+        };
+        let snapshot = match store::read(&dir.join("recent.json")) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                eprintln!("{error:#}");
+                None
+            }
+        };
+        let history = match store::read(&dir.join("seen-critical.json")) {
+            Ok(seen) => seen,
+            Err(error) => {
+                eprintln!("{error:#}");
+                None
+            }
+        };
+        let mut monitor = Self {
+            dir,
+            prefs,
+            snapshot,
+            source: Arc::new(Source::new()),
+            tray,
+            notifications,
+            history,
+            history_save_failed: false,
+            window: None,
+            checked: None,
+            fetching: false,
+            refresh_error: false,
+            prefs_error,
+        };
+        if monitor.history.is_none() {
+            monitor.check_notifications();
+        }
+        Ok(monitor)
+    }
+
+    fn check_notifications(&mut self) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let (history, new) = History::observe(
+            self.history.as_ref(),
+            &snapshot.advisories,
+            &self.prefs.systems,
+        );
+        if self.history.as_ref() == Some(&history) {
+            return;
+        }
+        match store::write(&self.dir.join("seen-critical.json"), &history) {
+            Ok(()) => {
+                self.history = Some(history);
+                self.history_save_failed = false;
+                if let Some(notifications) = &self.notifications {
+                    notifications.publish(&new, &self.prefs.systems);
+                }
+            }
+            Err(error) => eprintln!("No se pudo guardar el historial de notificaciones: {error:#}"),
+        }
+    }
+
+    fn matching(&self) -> impl Iterator<Item = &Advisory> {
+        self.snapshot
+            .iter()
+            .flat_map(|snapshot| &snapshot.advisories)
+            .filter(|advisory| !advisory.systems.is_disjoint(&self.prefs.systems))
+    }
+
+    fn is_unread(&self, advisory: &Advisory) -> bool {
+        self.history
+            .as_ref()
+            .is_some_and(|history| history.is_unread(&advisory.id))
+    }
+
+    fn unread_count(&self) -> usize {
+        self.matching()
+            .filter(|advisory| self.is_unread(advisory))
+            .count()
+    }
+
+    fn prioritized(&self) -> impl Iterator<Item = &Advisory> {
+        self.matching()
+            .filter(|advisory| self.is_unread(advisory))
+            .chain(self.matching().filter(|advisory| !self.is_unread(advisory)))
+    }
+
+    fn update_tray(&self) {
+        if let Some(tray) = &self.tray {
+            let count = (!self.prefs.systems.is_empty() && self.snapshot.is_some())
+                .then(|| self.matching().count());
+            let message = match count {
+                Some(count) => format!("Monitor CVE · {count} avisos críticos"),
+                None if self.prefs.systems.is_empty() => {
+                    "Monitor CVE · Selecciona tus sistemas".into()
+                }
+                None => "Monitor CVE · Sin datos".into(),
+            };
+            let unread = self.unread_count();
+            let message = match unread {
+                0 => message,
+                1 => format!("{message} · 1 nuevo"),
+                count => format!("{message} · {count} nuevos"),
+            };
+            let status = if self.refresh_error {
+                format!("{message} · Falló la consulta al NIST")
+            } else {
+                message
+            };
+            tray.update(count, &status);
+            tray.update_visible_preview(|| self.preview());
+        }
+    }
+
+    fn preview(&self) -> Preview {
+        let configured = !self.prefs.systems.is_empty();
+        let total = self.matching().count();
+        let title = match (configured && self.snapshot.is_some(), total) {
+            (false, _) => "Avisos críticos".into(),
+            (true, 1) => "1 aviso crítico".into(),
+            (true, count) => format!("{count} avisos críticos"),
+        };
+        let empty_message = if !configured {
+            Some("Selecciona tus sistemas de producción para ver sus avisos.")
+        } else if self.snapshot.is_none() {
+            Some("Los avisos aparecerán tras una consulta al NIST.")
+        } else if total == 0 {
+            Some("El feed reciente no tiene avisos críticos para tu selección.")
+        } else {
+            None
+        };
+        let rows = self
+            .prioritized()
+            .take(MAX_ROWS)
+            .map(|advisory| {
+                let score = format!("{:.1}", advisory.score).replace('.', ",");
+                let systems = advisory
+                    .systems
+                    .intersection(&self.prefs.systems)
+                    .copied()
+                    .map(System::label)
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let summary = if advisory.summary.trim().is_empty() {
+                    "Descripción disponible en la ficha del NIST.".into()
+                } else {
+                    advisory
+                        .summary
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                PreviewRow {
+                    headline: format!("{} · CVSS {score}", advisory.id),
+                    systems,
+                    summary,
+                    unread: self.is_unread(advisory),
+                }
+            })
+            .collect();
+        Preview {
+            title,
+            status: self.status(),
+            rows,
+            empty_message,
+            total,
+            configured,
+        }
+    }
+
+    fn status(&self) -> String {
+        if self.history_save_failed {
+            return "No se pudo guardar cuáles avisos viste.".into();
+        }
+        if self.fetching {
+            return "Consultando el NIST…".into();
+        }
+        if self.refresh_error {
+            return if self.snapshot.is_some() {
+                "Falló la consulta. Se muestran los últimos datos guardados.".into()
+            } else {
+                "No se pudo consultar el NIST. Se reintentará automáticamente.".into()
+            };
+        }
+        self.checked.map_or_else(
+            || {
+                format!(
+                    "Consulta automática cada {} minutos",
+                    feed::INTERVAL_MINUTES
+                )
+            },
+            |time| {
+                format!(
+                    "Última consulta {}",
+                    time.with_timezone(&Local).format("%d/%m %H:%M")
+                )
+            },
+        )
+    }
+}
+
+fn mark_visible_advisories_read(cx: &mut App) {
+    let monitor = cx.global_mut::<Monitor>();
+    let Some(mut history) = monitor.history.clone() else {
+        return;
+    };
+    history.mark_read(monitor.matching().map(|advisory| advisory.id.as_str()));
+    match store::write(&monitor.dir.join("seen-critical.json"), &history) {
+        Ok(()) => {
+            monitor.history = Some(history);
+            monitor.history_save_failed = false;
+            monitor.update_tray();
+        }
+        Err(error) => {
+            eprintln!("No se pudieron marcar los avisos como vistos: {error:#}");
+            monitor.history_save_failed = true;
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn toggle_system(system: System, cx: &mut App) {
+    let monitor = cx.global_mut::<Monitor>();
+    let mut systems = monitor.prefs.systems.clone();
+    if !systems.remove(&system) {
+        systems.insert(system);
+    }
+    let prefs = Preferences { systems };
+    match store::write(&monitor.dir.join("settings.json"), &prefs) {
+        Ok(()) => {
+            if monitor.prefs.systems.is_empty()
+                && !prefs.systems.is_empty()
+                && let Some(notifications) = &monitor.notifications
+            {
+                notifications.request_permission();
+            }
+            monitor.prefs = prefs;
+            monitor.prefs_error = None;
+        }
+        Err(error) => {
+            eprintln!("{error:#}");
+            monitor.prefs_error = Some("No se pudo guardar el cambio. Inténtalo de nuevo.".into());
+        }
+    }
+    monitor.update_tray();
+    cx.refresh_windows();
+}
+
+fn refresh(cx: &mut App) {
+    let monitor = cx.global_mut::<Monitor>();
+    if monitor.fetching {
+        return;
+    }
+    monitor.fetching = true;
+    let source = Arc::clone(&monitor.source);
+    let sha = monitor
+        .snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.sha256.clone());
+    let path = monitor.dir.join("recent.json");
+    monitor.update_tray();
+    cx.refresh_windows();
+
+    let worker = cx.background_spawn(async move {
+        let update = source.refresh(sha.as_deref())?;
+        if let Some(snapshot) = &update
+            && let Err(error) = store::write(&path, snapshot)
+        {
+            eprintln!("No se pudo guardar la copia local: {error:#}");
+        }
+        Ok::<_, anyhow::Error>(update)
+    });
+
+    cx.spawn(async move |cx| {
+        let result = worker.await;
+        let _ = cx.update(|cx| {
+            let monitor = cx.global_mut::<Monitor>();
+            monitor.fetching = false;
+            monitor.refresh_error = result.is_err();
+            match result {
+                Ok(snapshot) => {
+                    if let Some(snapshot) = snapshot {
+                        monitor.snapshot = Some(snapshot);
+                    }
+                    monitor.checked = Some(Utc::now());
+                    monitor.check_notifications();
+                }
+                Err(error) => eprintln!("Falló la consulta al NIST: {error:#}"),
+            }
+            monitor.update_tray();
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+fn show_dashboard(cx: &mut App, request: PanelRequest) {
+    let Some(monitor) = cx.try_global::<Monitor>() else {
+        return;
+    };
+    if let Some(tray) = &monitor.tray {
+        tray.close_preview();
+    }
+    let settings = request != PanelRequest::Advisories && monitor.prefs.systems.is_empty();
+    let advisories = request == PanelRequest::Advisories
+        || (request == PanelRequest::ExpandPreview && !settings);
+    if let Some(handle) = monitor.window
+        && handle
+            .update(cx, |view, window, cx| {
+                if advisories {
+                    view.show_advisories(cx);
+                }
+                window.activate_window();
+            })
+            .is_ok()
+    {
+        cx.activate(true);
+        return;
+    }
+    let bounds = Bounds::centered(None, size(px(780.), px(620.)), cx);
+    let window = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(630.), px(480.))),
+            window_background: WindowBackgroundAppearance::Transparent,
+            titlebar: Some(TitlebarOptions {
+                title: Some("Monitor CVE".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        |window, cx| cx.new(|cx| Dashboard::new(settings, window, cx)),
+    );
+    match window {
+        Ok(handle) => {
+            cx.global_mut::<Monitor>().window = Some(handle);
+            cx.activate(true);
+        }
+        Err(error) => eprintln!("No se pudo abrir el panel: {error:#}"),
+    }
+}
+
+fn toggle_preview(cx: &mut App) {
+    if let Some(monitor) = cx.try_global::<Monitor>()
+        && let Some(tray) = &monitor.tray
+    {
+        tray.toggle_preview(&monitor.preview());
+    }
+}
+
+fn main() {
+    let app = Application::new();
+    app.on_reopen(|cx| show_dashboard(cx, PanelRequest::Open));
+    app.run(|cx| {
+        let (send, clicks) = async_channel::unbounded();
+        let tray = match Tray::new(send.clone()) {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                eprintln!("{error:#}");
+                None
+            }
+        };
+        let monitor = match Monitor::load(tray, Notifications::new(send)) {
+            Ok(monitor) => monitor,
+            Err(error) => {
+                eprintln!("{error:#}");
+                cx.quit();
+                return;
+            }
+        };
+        let show = monitor.prefs.systems.is_empty() || monitor.tray.is_none();
+        if !monitor.prefs.systems.is_empty()
+            && let Some(notifications) = &monitor.notifications
+        {
+            notifications.request_permission();
+        }
+        monitor.update_tray();
+        cx.set_global(monitor);
+        if show {
+            show_dashboard(cx, PanelRequest::Open);
+        }
+        refresh(cx);
+
+        cx.spawn(async move |cx| {
+            let mut pending_click = None;
+            while let Ok(request) = clicks.recv().await {
+                drop(pending_click.take());
+                let result = match request {
+                    PanelRequest::TrayClick(TrayClick::Single) => {
+                        let delay = tray::double_click_interval();
+                        pending_click = Some(cx.spawn(async move |cx| {
+                            // Wait for AppKit's double-click window without flashing the preview.
+                            cx.background_executor().timer(delay).await;
+                            let _ = cx.update(toggle_preview);
+                        }));
+                        Ok(())
+                    }
+                    PanelRequest::TrayClick(TrayClick::Immediate) => cx.update(toggle_preview),
+                    PanelRequest::TrayClick(TrayClick::Double) => {
+                        cx.update(|cx| show_dashboard(cx, PanelRequest::ExpandPreview))
+                    }
+                    PanelRequest::TrayOptions => cx
+                        .update(|cx| cx.global::<Monitor>().tray.as_ref().map(Tray::options))
+                        .map(|options| {
+                            if let Some(options) = options {
+                                options.show();
+                            }
+                        }),
+                    PanelRequest::Quit => cx.update(|cx| cx.quit()),
+                    request => cx.update(|cx| show_dashboard(cx, request)),
+                };
+                if result.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(feed::INTERVAL).await;
+                if cx.update(refresh).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    });
+}

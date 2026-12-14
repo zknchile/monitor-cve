@@ -1,0 +1,23 @@
+[package]
+name = "monitor-cve"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+block2 = "0.6"
+chrono = { version = "0.4", features = ["serde"] }
+flate2 = "1"
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSAppearance", "NSApplication", "NSBox", "NSButton", "NSButtonCell", "NSCell", "NSColor", "NSColorSpace", "NSControl", "NSEvent", "NSFont", "NSGlassEffectView", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSParagraphStyle", "NSPopover", "NSResponder", "NSRunningApplication", "NSSegmentedControl", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSText", "NSTextField", "NSTintProminence", "NSView", "NSViewController", "NSWindow", "NSVisualEffectView", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSObject", "NSString"] }
+objc2-service-management = { version = "0.3", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
