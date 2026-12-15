@@ -2,6 +2,10 @@
 
 Monitor CVE is a macOS menu bar app built with Rust and GPUI. It shows recent security advisories for operating systems, Microsoft .NET (including .NET Framework and ASP.NET), and Microsoft IIS, using data from the U.S. National Vulnerability Database (NVD).
 
+## Demo
+
+![Monitor CVE demo showing how to open the preview from the macOS menu bar, view all advisories, filter by severity, and mark new advisories as seen](docs/monitor-cve-demo.gif)
+
 ## Using the app
 
 1. Open **Monitor CVE.app**. On first launch, **Configuración** (Settings) opens so you can select the products you use in production. Changes are saved immediately.
