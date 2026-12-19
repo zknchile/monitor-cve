@@ -35,6 +35,7 @@ pub struct Preview {
 pub struct PreviewRow {
     pub headline: String,
     pub severity: Option<SeverityFilter>,
+    pub published: String,
     pub systems: String,
     pub summary: String,
     pub unread: bool,
@@ -137,9 +138,15 @@ impl TrayPreview {
             let headline = label(mtm, &row.headline, 13., true, false);
             headline.setFrame(rect(INSET, top + 4., right - INSET, 18., height));
             view.addSubview(&headline);
-            let systems = label(mtm, &row.systems, 11., false, true);
-            systems.setFrame(rect(INSET, top + 24., width, 15., height));
-            view.addSubview(&systems);
+            let details = label(
+                mtm,
+                &format!("Publicada el {} · {}", row.published, row.systems),
+                11.,
+                false,
+                true,
+            );
+            details.setFrame(rect(INSET, top + 24., width, 15., height));
+            view.addSubview(&details);
             let summary = wrapping_label(mtm, &row.summary, 12., width);
             summary.setFrame(rect(INSET, top + 42., width, 30., height));
             view.addSubview(&summary);

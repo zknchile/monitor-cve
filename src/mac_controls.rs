@@ -28,6 +28,7 @@ pub enum Action {
     ToggleSystem(System),
     ToggleSeverity(SeverityFilter),
     Advisory(String),
+    CopyAllCves,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

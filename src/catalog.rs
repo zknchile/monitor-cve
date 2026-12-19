@@ -154,6 +154,13 @@ impl System {
             ("canonical" | "ubuntu", "ubuntu" | "ubuntu linux") => Some(Self::Ubuntu),
             ("debian", "debian" | "debian linux" | "debian gnu/linux") => Some(Self::Debian),
             ("red hat" | "redhat", "red hat enterprise linux") => Some(Self::RedHat),
+            ("red hat" | "redhat", name)
+                if name
+                    .strip_prefix("red hat enterprise linux ")
+                    .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit())) =>
+            {
+                Some(Self::RedHat)
+            }
             ("fedora" | "fedora project" | "fedoraproject", "fedora" | "fedora linux") => {
                 Some(Self::Fedora)
             }
@@ -167,6 +174,13 @@ impl System {
                 Some(Self::Suse)
             }
             ("oracle", "oracle linux") => Some(Self::Oracle),
+            ("oracle", name)
+                if name
+                    .strip_prefix("oracle linux ")
+                    .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit())) =>
+            {
+                Some(Self::Oracle)
+            }
             ("linux" | "linux kernel", "linux" | "linux kernel") => Some(Self::LinuxKernel),
             ("apple", "macos" | "mac os x" | "os x") => Some(Self::MacOs),
             ("freebsd" | "the freebsd project" | "freebsd project", "freebsd") => {
@@ -186,15 +200,17 @@ pub enum SeverityFilter {
     Medium,
     Low,
     None,
+    Pending,
 }
 
 impl SeverityFilter {
-    pub const LEVELS: [Self; 5] = [
+    pub const LEVELS: [Self; 6] = [
         Self::Critical,
         Self::High,
         Self::Medium,
         Self::Low,
         Self::None,
+        Self::Pending,
     ];
 
     pub fn from_score(score: f32) -> Option<Self> {
@@ -209,6 +225,7 @@ impl SeverityFilter {
             Self::Medium => "Media",
             Self::Low => "Baja",
             Self::None => "CVSS 0",
+            Self::Pending => "Pendiente de evaluación",
         }
     }
 
@@ -220,55 +237,63 @@ impl SeverityFilter {
             Self::Medium => (4.0..7.0).contains(&score),
             Self::Low => score > 0.0 && score < 4.0,
             Self::None => score == 0.0,
+            Self::Pending => false,
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(from = "StoredSeveritySelection")]
-pub struct SeveritySelection(BTreeSet<SeverityFilter>);
+pub struct SeveritySelection {
+    levels: BTreeSet<SeverityFilter>,
+}
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum StoredSeveritySelection {
+    Current { levels: BTreeSet<SeverityFilter> },
     Multiple(BTreeSet<SeverityFilter>),
     Single(SeverityFilter),
 }
 
 impl From<StoredSeveritySelection> for SeveritySelection {
     fn from(stored: StoredSeveritySelection) -> Self {
-        let levels = match stored {
+        let mut levels = match stored {
+            StoredSeveritySelection::Current { levels } => return Self { levels },
             StoredSeveritySelection::Multiple(levels) => levels,
             StoredSeveritySelection::Single(level) => BTreeSet::from([level]),
         };
         if levels.contains(&SeverityFilter::All) {
-            Self(BTreeSet::from(SeverityFilter::LEVELS))
-        } else {
-            Self(levels)
+            levels = BTreeSet::from(SeverityFilter::LEVELS);
+        } else if !levels.is_empty() {
+            levels.insert(SeverityFilter::Pending);
         }
+        Self { levels }
     }
 }
 
 impl Default for SeveritySelection {
     fn default() -> Self {
-        Self(BTreeSet::from([SeverityFilter::Critical]))
+        Self {
+            levels: BTreeSet::from([SeverityFilter::Critical, SeverityFilter::Pending]),
+        }
     }
 }
 
 impl SeveritySelection {
     pub fn contains(&self, level: SeverityFilter) -> bool {
         match level {
-            SeverityFilter::All => self.0.len() == SeverityFilter::LEVELS.len(),
-            _ => self.0.contains(&level),
+            SeverityFilter::All => self.levels.len() == SeverityFilter::LEVELS.len(),
+            _ => self.levels.contains(&level),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.levels.is_empty()
     }
 
     pub fn includes_noncritical(&self) -> bool {
-        self.0
+        self.levels
             .iter()
             .any(|&level| level != SeverityFilter::Critical)
     }
@@ -276,17 +301,20 @@ impl SeveritySelection {
     pub fn toggle(&mut self, level: SeverityFilter) {
         if level == SeverityFilter::All {
             if self.contains(SeverityFilter::All) {
-                self.0.clear();
+                self.levels.clear();
             } else {
-                self.0.extend(SeverityFilter::LEVELS);
+                self.levels.extend(SeverityFilter::LEVELS);
             }
-        } else if !self.0.remove(&level) {
-            self.0.insert(level);
+        } else if !self.levels.remove(&level) {
+            self.levels.insert(level);
         }
     }
 
-    pub fn matches(&self, score: f32) -> bool {
-        self.0.iter().any(|level| level.matches(score))
+    pub fn matches(&self, score: Option<f32>) -> bool {
+        score.map_or_else(
+            || self.contains(SeverityFilter::Pending),
+            |score| self.levels.iter().any(|level| level.matches(score)),
+        )
     }
 
     pub fn label(&self) -> String {
@@ -295,9 +323,15 @@ impl SeveritySelection {
         } else if self.contains(SeverityFilter::All) {
             SeverityFilter::All.label().into()
         } else {
-            self.0
+            self.levels
                 .iter()
-                .map(|level| level.label())
+                .map(|level| {
+                    if *level == SeverityFilter::Pending {
+                        "Pendientes"
+                    } else {
+                        level.label()
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         }
@@ -314,6 +348,19 @@ pub struct Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_is_distinct_from_zero_and_can_be_disabled_after_migration() {
+        let mut prefs: Preferences =
+            serde_json::from_str(r#"{"systems":["red_hat"],"severities":["critical"]}"#).unwrap();
+        assert!(prefs.severities.matches(None));
+        assert!(!prefs.severities.matches(Some(0.0)));
+        prefs.severities.toggle(SeverityFilter::Pending);
+        let restored: Preferences =
+            serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert!(!restored.severities.matches(None));
+        assert!(restored.severities.matches(Some(9.5)));
+    }
 
     #[test]
     fn severity_levels_match_the_cvss_boundaries() {
@@ -345,15 +392,18 @@ mod tests {
         assert!(all.severities.contains(All));
         let mut prefs: Preferences =
             serde_json::from_str(r#"{"systems":["ubuntu"],"severity":"high"}"#).unwrap();
-        assert_eq!(prefs.severities.0, BTreeSet::from([High]));
+        assert_eq!(prefs.severities.levels, BTreeSet::from([High, Pending]));
         prefs.severities.toggle(Critical);
         let restored: Preferences =
             serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
-        assert_eq!(restored.severities.0, BTreeSet::from([Critical, High]));
+        assert_eq!(
+            restored.severities.levels,
+            BTreeSet::from([Critical, High, Pending])
+        );
         assert_eq!(restored.systems, BTreeSet::from([System::Ubuntu]));
-        assert!(restored.severities.matches(9.1));
-        assert!(restored.severities.matches(8.0));
-        assert!(!restored.severities.matches(6.9));
+        assert!(restored.severities.matches(Some(9.1)));
+        assert!(restored.severities.matches(Some(8.0)));
+        assert!(!restored.severities.matches(Some(6.9)));
     }
 
     #[test]
@@ -365,11 +415,11 @@ mod tests {
         assert!(selected.contains(All));
         selected.toggle(High);
         assert!(!selected.contains(All));
-        assert!(!selected.matches(7.0));
-        assert!(selected.matches(9.0));
+        assert!(!selected.matches(Some(7.0)));
+        assert!(selected.matches(Some(9.0)));
         selected.toggle(All);
         selected.toggle(All);
         assert!(selected.is_empty());
-        assert!(!selected.matches(9.0));
+        assert!(!selected.matches(Some(9.0)));
     }
 }

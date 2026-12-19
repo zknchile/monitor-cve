@@ -104,7 +104,8 @@ impl Notifications {
                 .map(System::label)
                 .collect::<Vec<_>>()
                 .join(", ");
-            let score = format!("{:.1}", first.score).replace('.', ",");
+            let Some(score) = first.score else { return };
+            let score = format!("{score:.1}").replace('.', ",");
             Message {
                 id: first.id.clone(),
                 title: format!("Nuevo aviso crítico · {}", first.id),
@@ -251,10 +252,11 @@ fn discover<'a>(
 ) -> (BTreeSet<String>, Vec<&'a Advisory>) {
     let mut next = seen.cloned().unwrap_or_default();
     let mut new = Vec::new();
-    for advisory in advisories
-        .iter()
-        .filter(|advisory| SeverityFilter::Critical.matches(advisory.score))
-    {
+    for advisory in advisories.iter().filter(|advisory| {
+        advisory
+            .score
+            .is_some_and(|score| SeverityFilter::Critical.matches(score))
+    }) {
         if next.insert(advisory.id.clone())
             && seen.is_some()
             && !advisory.systems.is_disjoint(selected)
@@ -274,7 +276,8 @@ mod tests {
         Advisory {
             id: format!("CVE-2099-{number}"),
             published: "2099-01-01T10:00:00".parse().unwrap(),
-            score: 9.8,
+            score: Some(9.8),
+            origin: crate::feed::Origin::Nvd,
             cvss: "3.1".into(),
             systems: BTreeSet::from([system]),
             summary: String::new(),
@@ -302,7 +305,7 @@ mod tests {
         let matching = advisory(1002, System::Ubuntu);
         let other = advisory(1003, System::MacOs);
         let high = Advisory {
-            score: 8.9,
+            score: Some(8.9),
             ..advisory(1004, System::Ubuntu)
         };
         let update = [already_seen, matching.clone(), other, matching, high];

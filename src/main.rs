@@ -8,6 +8,7 @@ mod store;
 mod tray;
 mod tray_preview;
 mod ui;
+mod vendors;
 
 use anyhow::Result;
 use catalog::{Preferences, SeverityFilter, System};
@@ -19,7 +20,7 @@ use gpui::{
 };
 use notifications::{History, Notifications};
 use std::{path::PathBuf, sync::Arc};
-use tray::{Tray, TrayClick};
+use tray::{PULSE_FRAME_DELAY, PULSE_FRAMES, Tray, TrayClick};
 use tray_preview::{MAX_ROWS, Preview, PreviewRow};
 use ui::Dashboard;
 
@@ -45,7 +46,7 @@ struct Monitor {
     window: Option<WindowHandle<Dashboard>>,
     checked: Option<DateTime<Utc>>,
     fetching: bool,
-    refresh_error: bool,
+    failed_sources: Vec<&'static str>,
     prefs_error: Option<String>,
 }
 
@@ -64,13 +65,16 @@ impl Monitor {
                 )
             }
         };
-        let snapshot = match store::read(&dir.join("recent.json")) {
+        let mut snapshot: Option<Snapshot> = match store::read(&dir.join("recent.json")) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 eprintln!("{error:#}");
                 None
             }
         };
+        if let Some(cache) = &mut snapshot {
+            cache.rebuild();
+        }
         let history = match store::read(&dir.join("seen-critical.json")) {
             Ok(seen) => seen,
             Err(error) => {
@@ -90,7 +94,7 @@ impl Monitor {
             window: None,
             checked: None,
             fetching: false,
-            refresh_error: false,
+            failed_sources: Vec::new(),
             prefs_error,
         };
         if monitor.history.is_none() {
@@ -99,9 +103,9 @@ impl Monitor {
         Ok(monitor)
     }
 
-    fn check_notifications(&mut self) {
+    fn check_notifications(&mut self) -> bool {
         let Some(snapshot) = &self.snapshot else {
-            return;
+            return false;
         };
         let (history, new) = History::observe(
             self.history.as_ref(),
@@ -109,7 +113,7 @@ impl Monitor {
             &self.prefs.systems,
         );
         if self.history.as_ref() == Some(&history) {
-            return;
+            return false;
         }
         match store::write(&self.dir.join("seen-critical.json"), &history) {
             Ok(()) => {
@@ -118,8 +122,13 @@ impl Monitor {
                 if let Some(notifications) = &self.notifications {
                     notifications.publish(&new, &self.prefs.systems);
                 }
+                new.iter()
+                    .any(|advisory| self.prefs.severities.matches(advisory.score))
             }
-            Err(error) => eprintln!("No se pudo guardar el historial de notificaciones: {error:#}"),
+            Err(error) => {
+                eprintln!("No se pudo guardar el historial de notificaciones: {error:#}");
+                false
+            }
         }
     }
 
@@ -135,10 +144,9 @@ impl Monitor {
 
     fn outdated_severity_cache(&self) -> bool {
         self.prefs.severities.includes_noncritical()
-            && self
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.reusable_sha().is_none())
+            && self.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.updated.is_some() && snapshot.reusable_sha().is_none()
+            })
     }
 
     fn is_unread(&self, advisory: &Advisory) -> bool {
@@ -179,12 +187,12 @@ impl Monitor {
                 1 => format!("{message} · 1 nuevo"),
                 count => format!("{message} · {count} nuevos"),
             };
-            let status = if self.refresh_error {
-                format!("{message} · Falló la consulta al NIST")
+            let status = if !self.failed_sources.is_empty() {
+                format!("{message} · {}", self.status())
             } else {
                 message
             };
-            tray.update(count, &status);
+            tray.update(unread, &status);
             tray.update_visible_preview(|| self.preview());
         }
     }
@@ -214,7 +222,14 @@ impl Monitor {
             .prioritized()
             .take(MAX_ROWS)
             .map(|advisory| {
-                let score = format!("{:.1}", advisory.score).replace('.', ",");
+                let headline = match advisory.score {
+                    Some(score) => format!(
+                        "{} · CVSS {}",
+                        advisory.id,
+                        format!("{score:.1}").replace('.', ",")
+                    ),
+                    None => format!("{} · {}", advisory.id, SeverityFilter::Pending.label()),
+                };
                 let systems = advisory
                     .systems
                     .intersection(&self.prefs.systems)
@@ -223,7 +238,7 @@ impl Monitor {
                     .collect::<Vec<_>>()
                     .join(" · ");
                 let summary = if advisory.summary.trim().is_empty() {
-                    "Descripción disponible en la ficha del NIST.".into()
+                    "Descripción disponible en la ficha oficial.".into()
                 } else {
                     advisory
                         .summary
@@ -232,8 +247,9 @@ impl Monitor {
                         .join(" ")
                 };
                 PreviewRow {
-                    headline: format!("{} · CVSS {score}", advisory.id),
-                    severity: SeverityFilter::from_score(advisory.score),
+                    headline,
+                    severity: advisory.score.and_then(SeverityFilter::from_score),
+                    published: advisory.formatted_publication_date(),
                     systems,
                     summary,
                     unread: self.is_unread(advisory),
@@ -259,14 +275,10 @@ impl Monitor {
             return "No se pudo guardar cuáles avisos viste.".into();
         }
         if self.fetching {
-            return "Consultando el NIST…".into();
+            return "Consultando NVD, Red Hat y Oracle…".into();
         }
-        if self.refresh_error {
-            return if self.snapshot.is_some() {
-                "Falló la consulta. Se muestran los últimos datos guardados.".into()
-            } else {
-                "No se pudo consultar el NIST. Se reintentará automáticamente.".into()
-            };
+        if !self.failed_sources.is_empty() {
+            return format!("Sin actualizar · {}", self.failed_sources.join(", "));
         }
         self.checked.map_or_else(
             || {
@@ -348,44 +360,52 @@ fn refresh(cx: &mut App) {
     }
     monitor.fetching = true;
     let source = Arc::clone(&monitor.source);
-    let sha = monitor
-        .snapshot
-        .as_ref()
-        .and_then(Snapshot::reusable_sha)
-        .map(str::to_owned);
+    let cache = monitor.snapshot.clone().unwrap_or_default();
     let path = monitor.dir.join("recent.json");
     monitor.update_tray();
     cx.refresh_windows();
 
     let worker = cx.background_spawn(async move {
-        let update = source.refresh(sha.as_deref())?;
-        if let Some(snapshot) = &update
-            && let Err(error) = store::write(&path, snapshot)
+        let (snapshot, failed) = source.refresh(cache);
+        if failed.len() < 3
+            && let Err(error) = store::write(&path, &snapshot)
         {
             eprintln!("No se pudo guardar la copia local: {error:#}");
         }
-        Ok::<_, anyhow::Error>(update)
+        (snapshot, failed)
     });
 
     cx.spawn(async move |cx| {
-        let result = worker.await;
-        let _ = cx.update(|cx| {
+        let (snapshot, failed) = worker.await;
+        let pulse = cx.update(|cx| {
             let monitor = cx.global_mut::<Monitor>();
             monitor.fetching = false;
-            monitor.refresh_error = result.is_err();
-            match result {
-                Ok(snapshot) => {
-                    if let Some(snapshot) = snapshot {
-                        monitor.snapshot = Some(snapshot);
-                    }
-                    monitor.checked = Some(Utc::now());
-                    monitor.check_notifications();
-                }
-                Err(error) => eprintln!("Falló la consulta al NIST: {error:#}"),
-            }
+            monitor.failed_sources = failed;
+            let pulse = if monitor.failed_sources.len() < 3 {
+                monitor.snapshot = Some(snapshot);
+                monitor.checked = Some(Utc::now());
+                monitor.check_notifications()
+            } else {
+                false
+            };
             monitor.update_tray();
             cx.refresh_windows();
+            pulse
         });
+        if matches!(pulse, Ok(true)) {
+            for frame in PULSE_FRAMES {
+                cx.background_executor().timer(PULSE_FRAME_DELAY).await;
+                let moved = cx.update(|cx| {
+                    cx.global::<Monitor>()
+                        .tray
+                        .as_ref()
+                        .is_some_and(|tray| tray.show_pulse_frame(frame))
+                });
+                if !matches!(moved, Ok(true)) {
+                    break;
+                }
+            }
+        }
     })
     .detach();
 }

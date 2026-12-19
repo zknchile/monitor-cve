@@ -1,27 +1,73 @@
 use crate::catalog::System;
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, io::Read, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+    time::Duration,
+};
 
 const BASE: &str = "https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-recent";
 const MAX_JSON_SIZE: u64 = 96 * 1024 * 1024;
-const CLASSIFICATION_VERSION: u32 = 2;
+const CLASSIFICATION_VERSION: u32 = 3;
 pub const INTERVAL_MINUTES: u64 = 60;
 pub const INTERVAL: Duration = Duration::from_secs(INTERVAL_MINUTES * 60);
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Snapshot {
     sha256: String,
-    pub updated: DateTime<Utc>,
+    pub updated: Option<DateTime<Utc>>,
+    #[serde(rename = "advisories")]
+    nvd: Vec<Advisory>,
+    #[serde(default)]
+    rejected: BTreeSet<String>,
+    #[serde(default)]
+    red_hat: Vec<Advisory>,
+    #[serde(default)]
+    oracle: Vec<Advisory>,
+    #[serde(skip)]
     pub advisories: Vec<Advisory>,
     #[serde(default)]
     classification_version: u32,
 }
 
 impl Snapshot {
+    pub fn rebuild(&mut self) {
+        let mut by_id = BTreeMap::new();
+        // Prefer NVD scores, then Red Hat, then Oracle.
+        for row in self.red_hat.iter().chain(&self.oracle).chain(&self.nvd) {
+            if self.rejected.contains(&row.id)
+                || (row.systems.is_empty() && !by_id.contains_key(&row.id))
+            {
+                continue;
+            }
+            let current = by_id.entry(row.id.clone()).or_insert_with(|| row.clone());
+            current.systems.extend(&row.systems);
+            if row.origin == Origin::Nvd {
+                current.published = row.published;
+                if !row.summary.is_empty() {
+                    current.summary.clone_from(&row.summary);
+                }
+            }
+            if row.score.is_some() && (current.score.is_none() || row.origin == Origin::Nvd) {
+                current.origin = row.origin;
+                current.score = row.score;
+                current.cvss.clone_from(&row.cvss);
+            }
+        }
+        self.advisories = by_id.into_values().collect();
+        self.advisories.sort_unstable_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.published.cmp(&a.published))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
     pub fn reusable_sha(&self) -> Option<&str> {
         (self.classification_version == CLASSIFICATION_VERSION).then_some(self.sha256.as_str())
     }
@@ -31,20 +77,55 @@ impl Snapshot {
 pub struct Advisory {
     pub id: String,
     pub published: NaiveDateTime,
-    pub score: f32,
+    pub score: Option<f32>,
+    #[serde(default)]
+    pub origin: Origin,
     pub cvss: String,
     pub systems: BTreeSet<System>,
     pub summary: String,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize, Debug, PartialEq, Eq)]
+pub enum Origin {
+    #[default]
+    Nvd,
+    RedHat,
+    Oracle,
+}
+
+impl Origin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nvd => "NVD",
+            Self::RedHat => "Red Hat",
+            Self::Oracle => "Oracle Linux",
+        }
+    }
+}
+
 impl Advisory {
     pub fn url(&self) -> String {
-        format!("https://nvd.nist.gov/vuln/detail/{}", self.id)
+        match self.origin {
+            Origin::Nvd => format!("https://nvd.nist.gov/vuln/detail/{}", self.id),
+            Origin::RedHat => format!("https://access.redhat.com/security/cve/{}", self.id),
+            Origin::Oracle => format!("https://linux.oracle.com/cve/{}.html", self.id),
+        }
+    }
+
+    pub fn formatted_publication_date(&self) -> String {
+        if self.origin == Origin::Oracle && self.published.time() == chrono::NaiveTime::MIN {
+            return self.published.format("%d/%m/%Y").to_string();
+        }
+        self.published
+            .and_utc()
+            .with_timezone(&Local)
+            .format("%d/%m/%Y")
+            .to_string()
     }
 }
 
 pub struct Source {
-    http: ureq::Agent,
+    pub(crate) http: ureq::Agent,
 }
 
 impl Source {
@@ -63,8 +144,49 @@ impl Source {
         }
     }
 
+    pub fn refresh(&self, mut cache: Snapshot) -> (Snapshot, Vec<&'static str>) {
+        let today = Utc::now().date_naive();
+        let since = today - chrono::Days::new(8);
+        let mut failed = Vec::new();
+        std::thread::scope(|scope| {
+            let red_hat = scope.spawn(|| self.red_hat(since));
+            let oracle = scope.spawn(|| self.oracle(since, today));
+            match self.nvd(cache.reusable_sha()) {
+                Ok(Some(nvd)) => {
+                    cache.nvd = nvd.nvd;
+                    cache.rejected = nvd.rejected;
+                    cache.updated = nvd.updated;
+                    cache.sha256 = nvd.sha256;
+                    cache.classification_version = nvd.classification_version;
+                }
+                Ok(None) => (),
+                Err(error) => {
+                    eprintln!("NVD: {error:#}");
+                    failed.push("NVD");
+                }
+            }
+            for (name, task, rows) in [
+                ("Red Hat", red_hat, &mut cache.red_hat),
+                ("Oracle", oracle, &mut cache.oracle),
+            ] {
+                match task
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Consulta interrumpida")))
+                {
+                    Ok(data) => *rows = data,
+                    Err(error) => {
+                        eprintln!("{name}: {error:#}");
+                        failed.push(name);
+                    }
+                }
+            }
+        });
+        cache.rebuild();
+        (cache, failed)
+    }
+
     // None indicates that the cached snapshot already has this exact content.
-    pub fn refresh(&self, cached_sha: Option<&str>) -> Result<Option<Snapshot>> {
+    pub fn nvd(&self, cached_sha: Option<&str>) -> Result<Option<Snapshot>> {
         let meta = self
             .http
             .get(format!("{BASE}.meta"))
@@ -98,23 +220,24 @@ impl Source {
         );
 
         let raw: Feed = serde_json::from_slice(&json).context("Formato del feed inesperado")?;
-        let mut advisories: Vec<_> = raw
+        let rejected = raw
+            .vulnerabilities
+            .iter()
+            .filter(|e| e.cve.vuln_status.eq_ignore_ascii_case("rejected"))
+            .map(|e| e.cve.id.clone())
+            .collect();
+        let advisories: Vec<_> = raw
             .vulnerabilities
             .into_iter()
             .filter_map(|entry| entry.cve.into_advisory())
             .collect();
-        advisories.sort_unstable_by(|left, right| {
-            right
-                .score
-                .total_cmp(&left.score)
-                .then_with(|| right.published.cmp(&left.published))
-                .then_with(|| left.id.cmp(&right.id))
-        });
         Ok(Some(Snapshot {
             sha256,
-            updated,
-            advisories,
+            updated: Some(updated),
+            nvd: advisories,
+            rejected,
             classification_version: CLASSIFICATION_VERSION,
+            ..Snapshot::default()
         }))
     }
 }
@@ -156,7 +279,7 @@ impl Cve {
         if self.vuln_status.eq_ignore_ascii_case("rejected") {
             return None;
         }
-        let (cvss, score) = self.metrics.score()?;
+        let metric = self.metrics.score();
         let cpe_systems = self
             .configurations
             .iter()
@@ -176,7 +299,7 @@ impl Cve {
         if self.describes_windows_iis(&systems) {
             systems.insert(System::Iis);
         }
-        if systems.is_empty() {
+        if systems.is_empty() && metric.is_none() {
             return None;
         }
         let summary = self
@@ -194,8 +317,11 @@ impl Cve {
         Some(Advisory {
             id: self.id,
             published: self.published,
-            score,
-            cvss: cvss.to_owned(),
+            score: metric.map(|(_, score)| score),
+            origin: Origin::Nvd,
+            cvss: metric
+                .map(|(version, _)| version.to_owned())
+                .unwrap_or_default(),
             systems,
             summary,
         })
@@ -391,6 +517,69 @@ mod tests {
     }
 
     #[test]
+    fn pending_kernel_is_enriched_once_then_reclassified() {
+        let mut value = fixture();
+        value["id"] = json!("CVE-2026-145930");
+        value["metrics"] = json!({});
+        value["configurations"] = json!([]);
+        value["affected"] = json!([{"affectedData":[{"vendor":"Linux","product":"Linux","defaultStatus":"affected"}]}]);
+        let cve: Cve = serde_json::from_value(value).unwrap();
+        let kernel = cve.into_advisory().unwrap();
+        assert_eq!(kernel.score, None);
+        let mut cache = Snapshot {
+            nvd: vec![kernel.clone()],
+            ..Default::default()
+        };
+        cache.red_hat.push(Advisory {
+            origin: Origin::RedHat,
+            systems: BTreeSet::from([System::RedHat]),
+            score: Some(7.8),
+            cvss: "3.1".into(),
+            ..kernel.clone()
+        });
+        cache.oracle.push(Advisory {
+            origin: Origin::Oracle,
+            systems: BTreeSet::from([System::Oracle]),
+            ..kernel
+        });
+        cache.rebuild();
+        assert_eq!(cache.advisories.len(), 1);
+        assert_eq!(cache.advisories[0].score, Some(7.8));
+        assert_eq!(cache.advisories[0].systems.len(), 3);
+        cache.nvd[0].score = Some(0.0);
+        cache.rebuild();
+        assert_eq!(cache.advisories[0].score, Some(0.0));
+        assert_eq!(cache.advisories[0].origin, Origin::Nvd);
+        cache.rejected.insert("CVE-2026-145930".into());
+        cache.rebuild();
+        assert!(cache.advisories.is_empty());
+    }
+
+    #[test]
+    #[ignore = "queries the public NVD, Red Hat and Oracle services"]
+    fn live_sources() {
+        let (cache, failed) = Source::new().refresh(Snapshot::default());
+        println!(
+            "NVD {} Red Hat {} Oracle {} merged {} pending {}",
+            cache.nvd.len(),
+            cache.red_hat.len(),
+            cache.oracle.len(),
+            cache.advisories.len(),
+            cache
+                .advisories
+                .iter()
+                .filter(|a| a.score.is_none())
+                .count()
+        );
+        for a in &cache.advisories {
+            if a.id == "CVE-2026-145930" {
+                println!("{} {:?} {:?} {:?}", a.id, a.systems, a.score, a.origin);
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
     fn selects_supported_affected_products_and_primary_score() {
         let cve: Cve = serde_json::from_value(fixture()).unwrap();
         let advisory = cve.into_advisory().unwrap();
@@ -398,7 +587,7 @@ mod tests {
             advisory.systems,
             BTreeSet::from([System::WindowsServer, System::Ubuntu, System::Rocky])
         );
-        assert_eq!((advisory.cvss.as_str(), advisory.score), ("3.1", 9.0));
+        assert_eq!((advisory.cvss.as_str(), advisory.score), ("3.1", Some(9.0)));
         assert_eq!(advisory.summary, "Ejemplo");
     }
 
@@ -409,7 +598,7 @@ mod tests {
             json!([{"type": "Secondary", "cvssData": {"baseScore": 8.9}}]);
         let cve: Cve = serde_json::from_value(value).unwrap();
         let advisory = cve.into_advisory().unwrap();
-        assert_eq!((advisory.cvss.as_str(), advisory.score), ("4.0", 8.9));
+        assert_eq!((advisory.cvss.as_str(), advisory.score), ("4.0", Some(8.9)));
     }
 
     #[test]

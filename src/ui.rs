@@ -23,6 +23,8 @@ pub struct Dashboard {
     controls: Controls,
     startup_status: startup::Status,
     startup_error: Option<String>,
+    copied_count: Option<usize>,
+    copy_timer: Option<gpui::Task<()>>,
 }
 
 impl Dashboard {
@@ -106,6 +108,8 @@ impl Dashboard {
             controls: Controls::new(send),
             startup_status: startup::status(),
             startup_error: None,
+            copied_count: None,
+            copy_timer: None,
         }
     }
 
@@ -150,6 +154,27 @@ impl Dashboard {
             Action::ToggleSystem(system) => toggle_system(system, cx),
             Action::ToggleSeverity(severity) => toggle_severity(severity, cx),
             Action::Advisory(url) => cx.open_url(&url),
+            Action::CopyAllCves => {
+                let monitor = cx.global::<Monitor>();
+                let Some((text, count)) = cve_list(monitor.prioritized().map(|a| a.id.as_str()))
+                else {
+                    return;
+                };
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                self.copied_count = Some(count);
+                cx.notify();
+                // Replacing the task cancels the previous reset on consecutive clicks.
+                let delay = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_secs(2));
+                self.copy_timer = Some(cx.spawn(async move |view, cx| {
+                    delay.await;
+                    let _ = view.update(cx, |view, cx| {
+                        view.copied_count = None;
+                        cx.notify();
+                    });
+                }));
+            }
         }
     }
 
@@ -236,20 +261,21 @@ impl Render for Dashboard {
         } else {
             colors.control
         };
-        let feed_date = monitor.snapshot.as_ref().map(|snapshot| {
-            format!(
-                "Publicación del feed {}",
-                snapshot
-                    .updated
-                    .with_timezone(&Local)
-                    .format("%d/%m/%Y %H:%M")
-            )
-        });
+        let feed_date = monitor
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.updated)
+            .map(|updated| {
+                format!(
+                    "Publicación NVD {}",
+                    updated.with_timezone(&Local).format("%d/%m/%Y %H:%M")
+                )
+            });
 
         let content = if settings {
             settings_panel(monitor, self.startup_panel(&controls), colors, &controls)
         } else {
-            advisories_panel(monitor, colors, &controls)
+            advisories_panel(monitor, colors, &controls, self.copied_count)
         };
 
         div()
@@ -317,7 +343,7 @@ impl Render for Dashboard {
                             .child(
                                 div()
                                     .text_sm()
-                                    .text_color(if monitor.refresh_error {
+                                    .text_color(if !monitor.failed_sources.is_empty() {
                                         colors.critical
                                     } else {
                                         colors.label
@@ -374,7 +400,11 @@ fn settings_panel(
                     severity.label(),
                     monitor.prefs.severities.contains(severity),
                 )
-                .w(px(84.))
+                .w(px(if severity == SeverityFilter::Pending {
+                    202.
+                } else {
+                    84.
+                }))
                 .flex_shrink_0()
         });
     scroll_panel("settings-panel")
@@ -395,7 +425,17 @@ fn settings_panel(
         .child(colors.muted("El filtro abarca las versiones de cada producto. Consulta el aviso para verificar las versiones afectadas."))
 }
 
-fn advisories_panel(monitor: &Monitor, colors: Palette, controls: &ControlFrame) -> Stateful<Div> {
+fn cve_list<'a>(ids: impl Iterator<Item = &'a str>) -> Option<(String, usize)> {
+    let ids: Vec<_> = ids.collect();
+    (!ids.is_empty()).then(|| (ids.join("\n"), ids.len()))
+}
+
+fn advisories_panel(
+    monitor: &Monitor,
+    colors: Palette,
+    controls: &ControlFrame,
+    copied_count: Option<usize>,
+) -> Stateful<Div> {
     let count = monitor.matching().count();
     let title_text = match count {
         1 => "1 aviso".to_owned(),
@@ -410,15 +450,32 @@ fn advisories_panel(monitor: &Monitor, colors: Palette, controls: &ControlFrame)
                 .justify_between()
                 .gap_3()
                 .child(title(title_text))
-                .when(unread > 0, |heading| {
-                    heading.child(controls.button(
-                        Action::MarkAdvisoriesRead,
-                        "Marcar como vistos",
-                        154.,
-                        false,
-                        true,
-                    ))
-                }),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(controls.button(
+                            Action::CopyAllCves,
+                            match copied_count {
+                                Some(1) => "1 CVE copiado ✓".to_owned(),
+                                Some(n) => format!("{n} CVE copiados ✓"),
+                                None => "Copiar todos los CVE".to_owned(),
+                            },
+                            174.,
+                            false,
+                            count > 0,
+                        ))
+                        .when(unread > 0, |actions| {
+                            actions.child(controls.button(
+                                Action::MarkAdvisoriesRead,
+                                "Marcar como vistos",
+                                154.,
+                                false,
+                                true,
+                            ))
+                        }),
+                ),
         )
         .child(colors.muted(format!(
             "{} · Nuevos primero, luego por gravedad y fecha",
@@ -455,7 +512,7 @@ fn advisories_panel(monitor: &Monitor, colors: Palette, controls: &ControlFrame)
         } else if monitor.fetching {
             "Buscando avisos para tu selección…"
         } else {
-            "Los avisos aparecerán cuando se complete una consulta al NIST."
+            "Los avisos aparecerán cuando se complete la consulta a las fuentes."
         };
         return panel.child(colors.card().child(div().text_sm().child(message)));
     }
@@ -484,19 +541,20 @@ fn advisory_card(
     colors: Palette,
     controls: &ControlFrame,
 ) -> Div {
-    let published = advisory
-        .published
-        .and_utc()
-        .with_timezone(&Local)
-        .format("%d/%m/%Y");
-    let score = format!("{:.1}", advisory.score).replace('.', ",");
-    let severity = SeverityFilter::from_score(advisory.score);
-    let badge_color = severity.and_then(severity_badge_color);
-    let score_label = format!("{score} · CVSS {}", advisory.cvss);
-    let badge_label = if let Some(level) = severity {
-        format!("{} · {score_label}", level.label())
-    } else {
-        score_label
+    let published = advisory.formatted_publication_date();
+    let severity = advisory
+        .score
+        .and_then(SeverityFilter::from_score)
+        .unwrap_or(SeverityFilter::Pending);
+    let badge_color = severity_badge_color(severity);
+    let badge_label = match advisory.score {
+        Some(score) => format!(
+            "{} · {} · CVSS {}",
+            severity.label(),
+            format!("{score:.1}").replace('.', ","),
+            advisory.cvss
+        ),
+        None => severity.label().to_owned(),
     };
     colors
         .card()
@@ -550,7 +608,10 @@ fn advisory_card(
                         .child(badge_label),
                 ),
         )
-        .child(colors.muted(format!("{systems}  ·  {published}")))
+        .child(colors.muted(format!(
+            "{systems}  ·  {published}  ·  {}",
+            advisory.origin.label()
+        )))
         .when(!advisory.summary.is_empty(), |card| {
             card.child(
                 div()
@@ -599,5 +660,26 @@ impl Palette {
             .text_sm()
             .text_color(self.secondary)
             .child(text.into())
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::cve_list;
+
+    #[test]
+    fn copy_includes_the_full_list_in_display_order() {
+        let ids: Vec<_> = (1000..1021)
+            .rev()
+            .map(|n| format!("CVE-2026-{n}"))
+            .collect();
+        let (text, count) = cve_list(ids.iter().map(String::as_str)).unwrap();
+        assert_eq!(count, 21);
+        assert_eq!(text.split('\n').collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn empty_list_leaves_clipboard_untouched() {
+        assert_eq!(cve_list(std::iter::empty()), None);
     }
 }
