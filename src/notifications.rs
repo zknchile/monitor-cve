@@ -250,6 +250,8 @@ fn discover<'a>(
     advisories: &'a [Advisory],
     selected: &BTreeSet<System>,
 ) -> (BTreeSet<String>, Vec<&'a Advisory>) {
+    // Extending the display window must not turn historical CVEs into new alerts.
+    let recent = crate::catalog::Period::Eight.start(chrono::Local::now().date_naive());
     let mut next = seen.cloned().unwrap_or_default();
     let mut new = Vec::new();
     for advisory in advisories.iter().filter(|advisory| {
@@ -259,6 +261,7 @@ fn discover<'a>(
     }) {
         if next.insert(advisory.id.clone())
             && seen.is_some()
+            && advisory.publication_date() >= recent
             && !advisory.systems.is_disjoint(selected)
         {
             new.push(advisory);
@@ -282,6 +285,17 @@ mod tests {
             systems: BTreeSet::from([system]),
             summary: String::new(),
         }
+    }
+
+    #[test]
+    fn historical_critical_cves_are_seen_without_alerts() {
+        let selected = BTreeSet::from([System::Ubuntu]);
+        let mut old = advisory(1234, System::Ubuntu);
+        old.published = chrono::Utc::now().naive_utc() - chrono::Duration::days(12);
+        let snapshot = [old];
+        let (seen, new) = discover(Some(&BTreeSet::new()), &snapshot, &selected);
+        assert!(new.is_empty());
+        assert!(seen.contains(&snapshot[0].id));
     }
 
     #[test]

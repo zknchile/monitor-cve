@@ -338,8 +338,107 @@ impl SeveritySelection {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub enum Period {
+    #[default]
+    Eight = 8,
+    Fifteen = 15,
+    Thirty = 30,
+}
+
+impl Period {
+    pub const ALL: [Self; 3] = [Self::Eight, Self::Fifteen, Self::Thirty];
+
+    pub fn days(self) -> u64 {
+        self as u64
+    }
+
+    pub fn start(self, today: chrono::NaiveDate) -> chrono::NaiveDate {
+        today - chrono::Days::new(self.days() - 1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    Nvd,
+    Microsoft,
+    Apple,
+    RedHat,
+    Oracle,
+    Ubuntu,
+    Debian,
+}
+
+impl Provider {
+    pub const ALL: [Self; 7] = [
+        Self::Nvd,
+        Self::Microsoft,
+        Self::Apple,
+        Self::RedHat,
+        Self::Oracle,
+        Self::Ubuntu,
+        Self::Debian,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nvd => "NIST / NVD",
+            Self::Microsoft => "Microsoft MSRC",
+            Self::Apple => "Apple",
+            Self::RedHat => "Red Hat",
+            Self::Oracle => "Oracle Linux",
+            Self::Ubuntu => "Ubuntu",
+            Self::Debian => "Debian",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Providers(BTreeSet<Provider>);
+
+impl Default for Providers {
+    fn default() -> Self {
+        Self(Provider::ALL.into())
+    }
+}
+
+impl Providers {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn all_enabled(&self) -> bool {
+        self.0.len() == Provider::ALL.len()
+    }
+
+    pub fn adds_to(&self, previous: &Self) -> bool {
+        !self.0.is_subset(&previous.0)
+    }
+
+    pub fn enabled(&self, provider: Provider) -> bool {
+        self.0.contains(&provider)
+    }
+
+    pub fn toggle(&mut self, provider: Option<Provider>) {
+        if let Some(provider) = provider {
+            if !self.0.remove(&provider) {
+                self.0.insert(provider);
+            }
+        } else if self.all_enabled() {
+            self.0.clear();
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Preferences {
+    #[serde(default)]
+    pub providers: Providers,
+    #[serde(default)]
+    pub period: Period,
     pub systems: BTreeSet<System>,
     #[serde(default, alias = "severity")]
     pub severities: SeveritySelection,
@@ -348,6 +447,44 @@ pub struct Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn providers_default_to_all_and_persist_even_when_paused() {
+        let mut prefs: Preferences = serde_json::from_str(r#"{"systems":["ubuntu"]}"#).unwrap();
+        assert!(prefs.providers.all_enabled());
+        prefs.providers.toggle(None);
+        assert!(prefs.providers.is_empty());
+        for provider in Provider::ALL {
+            let restored: Preferences =
+                serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+            assert_eq!(restored.providers, prefs.providers);
+            prefs.providers.toggle(Some(provider));
+            assert!(prefs.providers.adds_to(&restored.providers));
+            assert!(prefs.providers.enabled(provider));
+        }
+        prefs.providers.toggle(Some(Provider::Apple));
+        prefs.providers.toggle(None);
+        assert!(prefs.providers.all_enabled());
+    }
+
+    #[test]
+    fn period_includes_today_and_survives_restart() {
+        let today = chrono::NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let mut prefs: Preferences = serde_json::from_str(r#"{"systems":["mac_os"]}"#).unwrap();
+        assert_eq!(prefs.period, Period::Eight);
+        for (period, date) in [
+            (Period::Eight, "2026-12-26"),
+            (Period::Fifteen, "2026-12-19"),
+            (Period::Thirty, "2026-12-04"),
+        ] {
+            assert_eq!(period.start(today).to_string(), date);
+            prefs.period = period;
+            let restored: Preferences =
+                serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+            assert_eq!(restored.period, period);
+            assert_eq!(restored.systems, prefs.systems);
+        }
+    }
 
     #[test]
     fn pending_is_distinct_from_zero_and_can_be_disabled_after_migration() {

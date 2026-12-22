@@ -1,6 +1,6 @@
-use crate::catalog::System;
+use crate::catalog::{Period, Provider, Providers, System};
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Local, NaiveDateTime, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, Utc};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,6 +28,16 @@ pub struct Snapshot {
     red_hat: Vec<Advisory>,
     #[serde(default)]
     oracle: Vec<Advisory>,
+    #[serde(default)]
+    ubuntu: Vec<Advisory>,
+    #[serde(default)]
+    debian: Vec<Advisory>,
+    #[serde(default)]
+    microsoft: Vec<Advisory>,
+    #[serde(default)]
+    apple: Vec<Advisory>,
+    #[serde(default)]
+    archive: Option<Archive>,
     #[serde(skip)]
     pub advisories: Vec<Advisory>,
     #[serde(default)]
@@ -35,16 +45,41 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn rebuild(&mut self) {
+    pub fn rebuild(&mut self, providers: &Providers) {
         let mut by_id = BTreeMap::new();
-        // Prefer NVD scores, then Red Hat, then Oracle.
-        for row in self.red_hat.iter().chain(&self.oracle).chain(&self.nvd) {
-            if self.rejected.contains(&row.id)
-                || (row.systems.is_empty() && !by_id.contains_key(&row.id))
+        // Prefer NVD scores, then Microsoft, Red Hat and Oracle.
+        let nvd = providers.enabled(Provider::Nvd);
+        let sources = [
+            (Provider::Microsoft, &self.microsoft),
+            (Provider::RedHat, &self.red_hat),
+            (Provider::Oracle, &self.oracle),
+            (Provider::Ubuntu, &self.ubuntu),
+            (Provider::Debian, &self.debian),
+            (Provider::Apple, &self.apple),
+        ];
+        let vendor_rows = sources
+            .into_iter()
+            .filter(|(provider, _)| providers.enabled(*provider))
+            .flat_map(|(_, rows)| rows);
+        let nvd_rows = self.archive.iter().flat_map(|a| &a.rows).chain(&self.nvd);
+        for row in vendor_rows.chain(nvd.then_some(nvd_rows).into_iter().flatten()) {
+            if (nvd
+                && (self.rejected.contains(&row.id)
+                    || self
+                        .archive
+                        .as_ref()
+                        .is_some_and(|a| a.rejected.contains(&row.id))))
+                || (row.systems.is_empty() && !by_id.contains_key(row.id.as_str()))
             {
                 continue;
             }
-            let current = by_id.entry(row.id.clone()).or_insert_with(|| row.clone());
+            let current = match by_id.entry(row.id.as_str()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(row.clone());
+                    continue;
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            };
             current.systems.extend(&row.systems);
             if row.origin == Origin::Nvd {
                 current.published = row.published;
@@ -91,13 +126,21 @@ pub enum Origin {
     Nvd,
     RedHat,
     Oracle,
+    Ubuntu,
+    Debian,
+    Microsoft,
+    Apple(u32),
 }
 
 impl Origin {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Microsoft => "Microsoft",
+            Self::Apple(_) => "Apple",
             Self::Nvd => "NVD",
             Self::RedHat => "Red Hat",
+            Self::Ubuntu => "Ubuntu",
+            Self::Debian => "Debian",
             Self::Oracle => "Oracle Linux",
         }
     }
@@ -106,30 +149,64 @@ impl Origin {
 impl Advisory {
     pub fn url(&self) -> String {
         match self.origin {
+            Origin::Microsoft => format!(
+                "https://msrc.microsoft.com/update-guide/vulnerability/{}",
+                self.id
+            ),
+            Origin::Apple(article) => format!("https://support.apple.com/en-us/{article}"),
             Origin::Nvd => format!("https://nvd.nist.gov/vuln/detail/{}", self.id),
             Origin::RedHat => format!("https://access.redhat.com/security/cve/{}", self.id),
+            Origin::Ubuntu => format!("https://ubuntu.com/security/{}", self.id),
+            Origin::Debian => format!("https://security-tracker.debian.org/tracker/{}", self.id),
             Origin::Oracle => format!("https://linux.oracle.com/cve/{}.html", self.id),
         }
     }
 
-    pub fn formatted_publication_date(&self) -> String {
-        if self.origin == Origin::Oracle && self.published.time() == chrono::NaiveTime::MIN {
-            return self.published.format("%d/%m/%Y").to_string();
+    pub fn publication_date(&self) -> chrono::NaiveDate {
+        if matches!(
+            self.origin,
+            Origin::Oracle | Origin::Debian | Origin::Apple(_)
+        ) && self.published.time() == chrono::NaiveTime::MIN
+        {
+            return self.published.date();
         }
-        self.published
-            .and_utc()
-            .with_timezone(&Local)
-            .format("%d/%m/%Y")
-            .to_string()
+        self.published.and_utc().with_timezone(&Local).date_naive()
+    }
+
+    pub fn formatted_publication_date(&self) -> String {
+        self.publication_date().format("%d/%m/%Y").to_string()
     }
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+struct Archive {
+    start: NaiveDate,
+    end: NaiveDate,
+    rows: Vec<Advisory>,
+    rejected: BTreeSet<String>,
+}
+
+impl Archive {
+    fn covers(&self, start: NaiveDate, end: NaiveDate) -> bool {
+        self.start <= start && self.end == end
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoricalPage {
+    start_index: usize,
+    total_results: usize,
+    vulnerabilities: Vec<Entry>,
+}
+
 pub struct Source {
-    pub(crate) http: ureq::Agent,
+    http: ureq::Agent,
+    providers: std::sync::RwLock<Providers>,
 }
 
 impl Source {
-    pub fn new() -> Self {
+    pub fn new(providers: Providers) -> Self {
         let config = ureq::Agent::config_builder()
             .https_only(true)
             .timeout_global(Some(Duration::from_secs(45)))
@@ -141,54 +218,208 @@ impl Source {
             .build();
         Self {
             http: config.into(),
+            providers: std::sync::RwLock::new(providers),
         }
     }
 
-    pub fn refresh(&self, mut cache: Snapshot) -> (Snapshot, Vec<&'static str>) {
+    pub fn set_providers(&self, providers: &Providers) {
+        self.providers.write().unwrap().clone_from(providers);
+    }
+
+    // Recheck before each request so disabling a paginated source stops later pages.
+    pub(crate) fn agent(&self, provider: Provider) -> Result<&ureq::Agent> {
+        ensure!(
+            self.providers.read().unwrap().enabled(provider),
+            "Fuente desactivada"
+        );
+        Ok(&self.http)
+    }
+
+    pub fn refresh(
+        &self,
+        previous: &Snapshot,
+        period: Period,
+        providers: &Providers,
+    ) -> (Option<Snapshot>, Vec<(Provider, &'static str)>) {
         let today = Utc::now().date_naive();
-        let since = today - chrono::Days::new(8);
+        let since = period.start(Local::now().date_naive()) - chrono::Days::new(1);
         let mut failed = Vec::new();
-        std::thread::scope(|scope| {
-            let red_hat = scope.spawn(|| self.red_hat(since));
-            let oracle = scope.spawn(|| self.oracle(since, today));
-            match self.nvd(cache.reusable_sha()) {
-                Ok(Some(nvd)) => {
-                    cache.nvd = nvd.nvd;
-                    cache.rejected = nvd.rejected;
-                    cache.updated = nvd.updated;
-                    cache.sha256 = nvd.sha256;
-                    cache.classification_version = nvd.classification_version;
-                }
-                Ok(None) => (),
-                Err(error) => {
+        let mut cache = std::thread::scope(|scope| {
+            let use_nvd = providers.enabled(Provider::Nvd);
+            let historical = (use_nvd && period != Period::Eight).then(|| {
+                scope.spawn(|| {
+                    let end = today - chrono::Days::new(6);
+                    if let Some(old) = previous.archive.as_ref().filter(|a| a.covers(since, end)) {
+                        return Ok(old.clone());
+                    }
+                    self.archive(since, end)
+                })
+            });
+            let red_hat = providers
+                .enabled(Provider::RedHat)
+                .then(|| scope.spawn(|| self.red_hat(since)));
+            let oracle = providers
+                .enabled(Provider::Oracle)
+                .then(|| scope.spawn(|| self.oracle(since, today)));
+            let ubuntu = providers
+                .enabled(Provider::Ubuntu)
+                .then(|| scope.spawn(|| self.ubuntu(since)));
+            let debian = providers
+                .enabled(Provider::Debian)
+                .then(|| scope.spawn(|| self.debian(since)));
+            let microsoft = providers
+                .enabled(Provider::Microsoft)
+                .then(|| scope.spawn(|| self.microsoft(since, today)));
+            let apple = providers
+                .enabled(Provider::Apple)
+                .then(|| scope.spawn(|| self.apple(since)));
+            let nvd = if use_nvd {
+                self.nvd(previous.reusable_sha())
+            } else {
+                Ok(None)
+            };
+            let mut success = use_nvd && nvd.is_ok();
+            let mut cache = nvd
+                .unwrap_or_else(|error| {
                     eprintln!("NVD: {error:#}");
-                    failed.push("NVD");
-                }
-            }
-            for (name, task, rows) in [
-                ("Red Hat", red_hat, &mut cache.red_hat),
-                ("Oracle", oracle, &mut cache.oracle),
+                    failed.push((Provider::Nvd, "NVD"));
+                    None
+                })
+                .unwrap_or_else(|| Snapshot {
+                    nvd: previous.nvd.clone(),
+                    rejected: previous.rejected.clone(),
+                    updated: previous.updated,
+                    sha256: previous.sha256.clone(),
+                    classification_version: previous.classification_version,
+                    ..Default::default()
+                });
+            for (provider, task, rows, old) in [
+                (
+                    Provider::RedHat,
+                    red_hat,
+                    &mut cache.red_hat,
+                    &previous.red_hat,
+                ),
+                (
+                    Provider::Oracle,
+                    oracle,
+                    &mut cache.oracle,
+                    &previous.oracle,
+                ),
+                (
+                    Provider::Ubuntu,
+                    ubuntu,
+                    &mut cache.ubuntu,
+                    &previous.ubuntu,
+                ),
+                (
+                    Provider::Debian,
+                    debian,
+                    &mut cache.debian,
+                    &previous.debian,
+                ),
+                (
+                    Provider::Microsoft,
+                    microsoft,
+                    &mut cache.microsoft,
+                    &previous.microsoft,
+                ),
+                (Provider::Apple, apple, &mut cache.apple, &previous.apple),
             ] {
+                let Some(task) = task else {
+                    rows.clone_from(old);
+                    continue;
+                };
+                let name = provider.label();
                 match task
                     .join()
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("Consulta interrumpida")))
                 {
-                    Ok(data) => *rows = data,
+                    Ok(data) => {
+                        *rows = data;
+                        success = true;
+                    }
                     Err(error) => {
                         eprintln!("{name}: {error:#}");
-                        failed.push(name);
+                        failed.push((provider, name));
+                        rows.clone_from(old);
                     }
                 }
             }
+            if let Some(task) = historical {
+                match task
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Consulta interrumpida")))
+                {
+                    Ok(data) => cache.archive = Some(data),
+                    Err(error) => {
+                        eprintln!("Histórico NVD: {error:#}");
+                        failed.push((Provider::Nvd, "Histórico NVD"));
+                        cache.archive.clone_from(&previous.archive);
+                    }
+                }
+            } else if let Some(archive) = &previous.archive
+                && archive.end == today - chrono::Days::new(6)
+            {
+                cache.archive = Some(archive.clone());
+            }
+            success.then_some(cache)
         });
-        cache.rebuild();
+        if let Some(snapshot) = &mut cache {
+            snapshot.rebuild(providers);
+        }
         (cache, failed)
+    }
+
+    // The recent feed only covers about eight days. Overlap its oldest day
+    // so a delay in feed publication cannot open a gap at the boundary.
+    fn archive(&self, start: NaiveDate, end: NaiveDate) -> Result<Archive> {
+        let mut data = Archive {
+            start,
+            end,
+            rows: Vec::new(),
+            rejected: BTreeSet::new(),
+        };
+        let mut index = 0;
+        for _ in 0..40 {
+            if index > 0 {
+                std::thread::sleep(Duration::from_secs(6));
+            }
+            let url = format!(
+                "https://services.nvd.nist.gov/rest/json/cves/2.0?pubStartDate={start}T00:00:00.000&pubEndDate={end}T00:00:00.000&startIndex={index}"
+            );
+            let bytes = self
+                .agent(Provider::Nvd)?
+                .get(url)
+                .call()?
+                .body_mut()
+                .with_config()
+                .limit(MAX_JSON_SIZE)
+                .read_to_vec()?;
+            let page: HistoricalPage = serde_json::from_slice(&bytes)?;
+            ensure!(
+                page.start_index == index && !page.vulnerabilities.is_empty(),
+                "Página histórica NVD inválida"
+            );
+            index += page.vulnerabilities.len();
+            for entry in page.vulnerabilities {
+                if entry.cve.vuln_status.eq_ignore_ascii_case("rejected") {
+                    data.rejected.insert(entry.cve.id);
+                } else if let Some(row) = entry.cve.into_advisory() {
+                    data.rows.push(row);
+                }
+            }
+            if index >= page.total_results {
+                return Ok(data);
+            }
+        }
+        anyhow::bail!("Demasiadas páginas del histórico NVD")
     }
 
     // None indicates that the cached snapshot already has this exact content.
     pub fn nvd(&self, cached_sha: Option<&str>) -> Result<Option<Snapshot>> {
         let meta = self
-            .http
+            .agent(Provider::Nvd)?
             .get(format!("{BASE}.meta"))
             .call()?
             .body_mut()
@@ -208,7 +439,10 @@ impl Source {
             .context("Tamaño del feed inválido")?;
         ensure!(size <= MAX_JSON_SIZE, "El feed supera el tamaño admitido");
         let updated = DateTime::parse_from_rfc3339(field(&meta, "lastModifiedDate")?)?.to_utc();
-        let mut response = self.http.get(format!("{BASE}.json.gz")).call()?;
+        let mut response = self
+            .agent(Provider::Nvd)?
+            .get(format!("{BASE}.json.gz"))
+            .call()?;
         let mut json = Vec::with_capacity(size as usize);
         GzDecoder::new(response.body_mut().as_reader())
             .take(size + 1)
@@ -542,28 +776,157 @@ mod tests {
             systems: BTreeSet::from([System::Oracle]),
             ..kernel
         });
-        cache.rebuild();
+        cache.rebuild(&Providers::default());
         assert_eq!(cache.advisories.len(), 1);
         assert_eq!(cache.advisories[0].score, Some(7.8));
         assert_eq!(cache.advisories[0].systems.len(), 3);
         cache.nvd[0].score = Some(0.0);
-        cache.rebuild();
+        cache.rebuild(&Providers::default());
         assert_eq!(cache.advisories[0].score, Some(0.0));
         assert_eq!(cache.advisories[0].origin, Origin::Nvd);
         cache.rejected.insert("CVE-2026-145930".into());
-        cache.rebuild();
+        cache.rebuild(&Providers::default());
         assert!(cache.advisories.is_empty());
     }
 
     #[test]
-    #[ignore = "queries the public NVD, Red Hat and Oracle services"]
-    fn live_sources() {
-        let (cache, failed) = Source::new().refresh(Snapshot::default());
+    fn disabling_nvd_removes_cached_scores_products_and_rejections() {
+        let entry: Cve = serde_json::from_value(fixture()).unwrap();
+        let row = entry.into_advisory().unwrap();
+        let mut cache = Snapshot {
+            apple: vec![Advisory {
+                origin: Origin::Apple(123456),
+                score: None,
+                cvss: String::new(),
+                systems: [System::MacOs].into(),
+                ..row.clone()
+            }],
+            nvd: vec![row.clone()],
+            ..Default::default()
+        };
+        let mut providers = Providers::default();
+        cache.rebuild(&providers);
+        assert_eq!(cache.advisories[0].origin, Origin::Nvd);
+        cache.rejected.insert(row.id);
+        cache.rebuild(&providers);
+        assert!(cache.advisories.is_empty());
+        providers.toggle(Some(Provider::Nvd));
+        cache.rebuild(&providers);
+        assert_eq!(cache.advisories[0].systems, [System::MacOs].into());
+        assert_eq!(cache.advisories[0].score, None);
+        assert_eq!(cache.advisories[0].origin, Origin::Apple(123456));
+        providers.toggle(Some(Provider::Apple));
+        cache.rebuild(&providers);
+        assert!(cache.advisories.is_empty());
+    }
+
+    #[test]
+    fn paused_sources_skip_all_requests_including_history() {
+        let mut providers = Providers::default();
+        let source = Source::new(providers.clone());
+        providers.toggle(None);
+        source.set_providers(&providers);
+        for id in Provider::ALL {
+            assert!(source.agent(id).is_err());
+        }
+        let (cache, failures) = source.refresh(&Snapshot::default(), Period::Thirty, &providers);
+        assert!(cache.is_none() && failures.is_empty());
+    }
+
+    #[test]
+    #[ignore = "queries only Debian, with NVD history disabled"]
+    fn live_one_provider() {
+        let mut providers = Providers::default();
+        providers.toggle(None);
+        providers.toggle(Some(Provider::Debian));
+        let (cache, failed) = Source::new(providers.clone()).refresh(
+            &Snapshot::default(),
+            Period::Thirty,
+            &providers,
+        );
+        assert!(failed.is_empty(), "{failed:?}");
+        let cache = cache.unwrap();
+        assert!(cache.archive.is_none() && cache.updated.is_none());
+        assert!(!cache.advisories.is_empty());
+        assert!(cache.advisories.iter().all(|a| a.origin == Origin::Debian));
+        println!("Debian only: {} CVEs", cache.advisories.len());
+    }
+
+    #[test]
+    fn cached_archive_covers_shorter_windows_until_the_next_day() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let end = today - chrono::Days::new(6);
+        let start = Period::Thirty.start(today) - chrono::Days::new(1);
+        let cve: Cve = serde_json::from_value(fixture()).unwrap();
+        let entry = cve.into_advisory().unwrap();
+        let snapshot = Snapshot {
+            archive: Some(Archive {
+                start,
+                end,
+                rows: vec![entry.clone()],
+                rejected: BTreeSet::new(),
+            }),
+            nvd: vec![entry],
+            ..Default::default()
+        };
+        let mut restored: Snapshot =
+            serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        restored.rebuild(&Providers::default());
+        assert_eq!(restored.advisories.len(), 1);
+        let archive = restored.archive.unwrap();
+        assert!(archive.covers(start, end));
+        assert!(archive.covers(Period::Fifteen.start(today), end));
+        assert!(!archive.covers(start.pred_opt().unwrap(), end));
+        assert!(!archive.covers(start, end.succ_opt().unwrap()));
+    }
+
+    #[test]
+    #[ignore = "downloads thirty days of official advisories"]
+    fn live_thirty_days() {
+        let (cache, failed) = Source::new(Providers::default()).refresh(
+            &Snapshot::default(),
+            Period::Thirty,
+            &Providers::default(),
+        );
+        let cache = cache.unwrap();
         println!(
-            "NVD {} Red Hat {} Oracle {} merged {} pending {}",
+            "Failed {failed:?}, total {}, archive {}",
+            cache.advisories.len(),
+            cache.archive.as_ref().map_or(0, |a| a.rows.len())
+        );
+        assert!(failed.is_empty());
+        let today = Local::now().date_naive();
+        for period in Period::ALL {
+            let range = period.start(today)..=today;
+            println!(
+                "{period:?}: {}",
+                cache
+                    .advisories
+                    .iter()
+                    .filter(|a| range.contains(&a.publication_date()))
+                    .count()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "queries all official services"]
+    fn live_sources() {
+        let (cache, failed) = Source::new(Providers::default()).refresh(
+            &Snapshot::default(),
+            Period::Eight,
+            &Providers::default(),
+        );
+        let cache = cache.expect("all services failed");
+        println!(
+            "NVD {} Red Hat {} Oracle {} Ubuntu {} Debian {} Microsoft {} Apple {} merged {} pending {}",
             cache.nvd.len(),
             cache.red_hat.len(),
             cache.oracle.len(),
+            cache.ubuntu.len(),
+            cache.debian.len(),
+            cache.microsoft.len(),
+            cache.apple.len(),
             cache.advisories.len(),
             cache
                 .advisories

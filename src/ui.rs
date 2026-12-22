@@ -1,13 +1,15 @@
 use crate::{
     Monitor,
-    catalog::{SeverityFilter, System},
+    catalog::{Period, Provider, SeverityFilter, System},
     feed::Advisory,
     mac_appearance::{
         GlassNavigation, HEADER_HEIGHT, HEADER_INSET, NEW_BADGE_COLOR, NEW_BADGE_TEXT, Palette,
         Panel, attach_window_material, severity_badge_color,
     },
     mac_controls::{Action, ControlFrame, Controls},
-    mark_visible_advisories_read, refresh, startup, toggle_severity, toggle_system,
+    mark_visible_advisories_read,
+    notifications::History,
+    refresh, startup, toggle_severity, toggle_system,
 };
 use chrono::Local;
 use gpui::{
@@ -140,6 +142,7 @@ impl Dashboard {
         match action {
             Action::Panel(panel) => self.show_panel(panel, cx),
             Action::OpenSettings => self.show_panel(Panel::Settings, cx),
+            Action::SetPeriod(period) => crate::set_period(period, cx),
             Action::Refresh => refresh(cx),
             Action::Feed => cx.open_url("https://nvd.nist.gov/vuln/data-feeds"),
             Action::Quit => cx.quit(),
@@ -151,12 +154,14 @@ impl Dashboard {
                 self.startup_error = error;
                 cx.notify();
             }
+            Action::ToggleProvider(provider) => crate::toggle_provider(provider, cx),
             Action::ToggleSystem(system) => toggle_system(system, cx),
             Action::ToggleSeverity(severity) => toggle_severity(severity, cx),
             Action::Advisory(url) => cx.open_url(&url),
-            Action::CopyAllCves => {
+            Action::CopyNewCves => {
                 let monitor = cx.global::<Monitor>();
-                let Some((text, count)) = cve_list(monitor.prioritized().map(|a| a.id.as_str()))
+                let Some((text, count)) =
+                    new_cve_markdown(monitor.matching(), monitor.history.as_ref())
                 else {
                     return;
                 };
@@ -261,9 +266,11 @@ impl Render for Dashboard {
         } else {
             colors.control
         };
+        let nvd = monitor.prefs.providers.enabled(Provider::Nvd);
         let feed_date = monitor
             .snapshot
             .as_ref()
+            .filter(|_| nvd)
             .and_then(|s| s.updated)
             .map(|updated| {
                 format!(
@@ -358,7 +365,15 @@ impl Render for Dashboard {
                             .gap_2()
                             .items_center()
                             .flex_shrink_0()
-                            .child(controls.button(Action::Feed, "NIST / NVD ↗", 104., false, true))
+                            .when(nvd, |bar| {
+                                bar.child(controls.button(
+                                    Action::Feed,
+                                    "NIST / NVD ↗",
+                                    104.,
+                                    false,
+                                    true,
+                                ))
+                            })
                             .child(controls.button(
                                 Action::Refresh,
                                 if refreshing {
@@ -368,7 +383,7 @@ impl Render for Dashboard {
                                 },
                                 110.,
                                 true,
-                                !refreshing,
+                                !refreshing && !monitor.prefs.providers.is_empty(),
                             ))
                             .child(controls.button(Action::Quit, "Salir", 68., false, true)),
                     ),
@@ -383,6 +398,19 @@ fn settings_panel(
     colors: Palette,
     controls: &ControlFrame,
 ) -> Stateful<Div> {
+    let providers = &monitor.prefs.providers;
+    let sources = std::iter::once(controls.checkbox(
+        Action::ToggleProvider(None),
+        "Todas",
+        providers.all_enabled(),
+    ))
+    .chain(Provider::ALL.into_iter().map(|provider| {
+        controls.checkbox(
+            Action::ToggleProvider(Some(provider)),
+            provider.label(),
+            providers.enabled(provider),
+        )
+    }));
     let systems = System::ALL.into_iter().map(|system| {
         controls.checkbox(
             Action::ToggleSystem(system),
@@ -412,6 +440,18 @@ fn settings_panel(
             panel.child(div().rounded_md().bg(colors.critical_fill).text_color(colors.critical)
                 .text_sm().p_3().child(error))
         })
+        .child(title("Período de publicación"))
+        .child(colors.card().gap_1()
+            .child(div().flex().items_center().gap_3().children(Period::ALL.into_iter().map(|period| controls.period(period, monitor.prefs.period))))
+            .child(colors.muted("Incluye hoy. Al ampliar el período se descargan los avisos anteriores.")))
+        .child(title("Fuentes oficiales"))
+        .child(colors.card().gap_2()
+            .child(div().grid().grid_cols(2).gap_x_6().gap_y_1().children(sources))
+            .child(colors.muted(if providers.is_empty() {
+                "Consultas en pausa. Selecciona una fuente para reanudarlas."
+            } else {
+                "Solo se consultan las fuentes marcadas. Un mismo CVE puede aparecer en varias."
+            })))
         .child(title("Severidad"))
         .child(
             colors.card().gap_2()
@@ -425,9 +465,58 @@ fn settings_panel(
         .child(colors.muted("El filtro abarca las versiones de cada producto. Consulta el aviso para verificar las versiones afectadas."))
 }
 
-fn cve_list<'a>(ids: impl Iterator<Item = &'a str>) -> Option<(String, usize)> {
-    let ids: Vec<_> = ids.collect();
-    (!ids.is_empty()).then(|| (ids.join("\n"), ids.len()))
+fn advisory_severity(advisory: &Advisory) -> SeverityFilter {
+    advisory
+        .score
+        .and_then(SeverityFilter::from_score)
+        .unwrap_or(SeverityFilter::Pending)
+}
+
+fn new_cve_markdown<'a>(
+    advisories: impl Iterator<Item = &'a Advisory>,
+    history: Option<&History>,
+) -> Option<(String, usize)> {
+    let history = history?;
+    let entries: Vec<_> = advisories
+        .filter(|advisory| history.is_unread(&advisory.id))
+        .map(|advisory| {
+            // Keep feed text inside its field even when it contains Markdown or line breaks.
+            let mut description = String::new();
+            for word in advisory.summary.split_whitespace() {
+                if !description.is_empty() {
+                    description.push(' ');
+                }
+                for ch in word.chars() {
+                    if r"\`*_[]<>~".contains(ch) {
+                        description.push('\\');
+                    }
+                    description.push(ch);
+                }
+            }
+            if description.is_empty() {
+                description.push_str("Descripción no disponible");
+            }
+            let cvss = match advisory.score {
+                Some(score) if advisory.cvss.is_empty() => format!("{score:.1}"),
+                Some(score) => format!("{score:.1} (v{})", advisory.cvss),
+                None => "No disponible".to_owned(),
+            };
+            let products = if advisory.systems.is_empty() {
+                "Sin identificar".to_owned()
+            } else {
+                advisory.systems.iter().copied().map(System::label).collect::<Vec<_>>().join(", ")
+            };
+            format!(
+                "- **CVE:** {}\n  - **Fecha de publicación:** {}\n  - **Severidad:** {}\n  - **Puntaje CVSS:** {cvss}\n  - **Productos afectados:** {products}\n  - **Descripción:** {}\n  - **URL:** <{}>",
+                advisory.id,
+                advisory.formatted_publication_date(),
+                advisory_severity(advisory).label(),
+                description,
+                advisory.url()
+            )
+        })
+        .collect();
+    (!entries.is_empty()).then(|| (entries.join("\n"), entries.len()))
 }
 
 fn advisories_panel(
@@ -456,15 +545,15 @@ fn advisories_panel(
                         .items_center()
                         .gap_2()
                         .child(controls.button(
-                            Action::CopyAllCves,
+                            Action::CopyNewCves,
                             match copied_count {
                                 Some(1) => "1 CVE copiado ✓".to_owned(),
                                 Some(n) => format!("{n} CVE copiados ✓"),
-                                None => "Copiar todos los CVE".to_owned(),
+                                None => "Copiar CVE nuevos".to_owned(),
                             },
                             174.,
                             false,
-                            count > 0,
+                            unread > 0,
                         ))
                         .when(unread > 0, |actions| {
                             actions.child(controls.button(
@@ -478,7 +567,8 @@ fn advisories_panel(
                 ),
         )
         .child(colors.muted(format!(
-            "{} · Nuevos primero, luego por gravedad y fecha",
+            "Últimos {} días · {} · Nuevos primero, luego por gravedad y fecha",
+            monitor.prefs.period.days(),
             monitor.prefs.severities.label(),
         )));
     if monitor.prefs.systems.is_empty() {
@@ -505,7 +595,9 @@ fn advisories_panel(
         panel.child(colors.muted("Actualiza el feed del NIST para obtener todas las severidades."))
     });
     if count == 0 {
-        let message = if monitor.prefs.severities.is_empty() {
+        let message = if monitor.prefs.providers.is_empty() {
+            "Selecciona una fuente oficial en Configuración para reanudar las consultas."
+        } else if monitor.prefs.severities.is_empty() {
             "Marca al menos una severidad en Configuración."
         } else if monitor.snapshot.is_some() {
             "No hay avisos en los datos descargados para tu selección."
@@ -542,10 +634,7 @@ fn advisory_card(
     controls: &ControlFrame,
 ) -> Div {
     let published = advisory.formatted_publication_date();
-    let severity = advisory
-        .score
-        .and_then(SeverityFilter::from_score)
-        .unwrap_or(SeverityFilter::Pending);
+    let severity = advisory_severity(advisory);
     let badge_color = severity_badge_color(severity);
     let badge_label = match advisory.score {
         Some(score) => format!(
@@ -665,21 +754,114 @@ impl Palette {
 
 #[cfg(test)]
 mod copy_tests {
-    use super::cve_list;
+    use super::{Advisory, History, System, new_cve_markdown};
+    use crate::feed::Origin;
+
+    fn advisory(id: &str) -> Advisory {
+        Advisory {
+            id: id.into(),
+            published: "2026-01-01T00:00:00".parse().unwrap(),
+            score: Some(9.8),
+            origin: Origin::Nvd,
+            cvss: "3.1".into(),
+            systems: [System::Ubuntu, System::Debian].into(),
+            summary: "Ejemplo de aviso".into(),
+        }
+    }
+
+    fn history(unread: &[&str]) -> History {
+        serde_json::from_value(serde_json::json!({"seen": unread, "unread": unread})).unwrap()
+    }
 
     #[test]
-    fn copy_includes_the_full_list_in_display_order() {
+    fn copy_excludes_seen_and_hidden_advisories() {
+        let mut alerts = history(&["CVE-2026-1001", "CVE-2026-1002", "CVE-2026-1003"]);
+        alerts.mark_read(["CVE-2026-1001"]);
+        let matching = ["CVE-2026-1001", "CVE-2026-1002", "CVE-2026-1004"].map(advisory);
+        assert_eq!(
+            new_cve_markdown(matching.iter(), Some(&alerts)),
+            Some((
+                format!(
+                    "- **CVE:** CVE-2026-1002
+  - **Fecha de publicación:** {}
+  - **Severidad:** Crítica
+  - **Puntaje CVSS:** 9.8 (v3.1)
+  - **Productos afectados:** Ubuntu, Debian
+  - **Descripción:** Ejemplo de aviso
+  - **URL:** <https://nvd.nist.gov/vuln/detail/CVE-2026-1002>",
+                    matching[1].formatted_publication_date()
+                ),
+                1
+            ))
+        );
+        alerts.mark_read(["CVE-2026-1002"]);
+        assert_eq!(new_cve_markdown(matching.iter(), Some(&alerts)), None);
+        assert_eq!(new_cve_markdown(matching.iter(), None), None);
+    }
+
+    #[test]
+    fn copy_includes_all_new_ids_in_display_order() {
         let ids: Vec<_> = (1000..1021)
             .rev()
             .map(|n| format!("CVE-2026-{n}"))
             .collect();
-        let (text, count) = cve_list(ids.iter().map(String::as_str)).unwrap();
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        let rows: Vec<_> = ids.iter().map(|id| advisory(id)).collect();
+        let (text, count) = new_cve_markdown(rows.iter(), Some(&history(&ids))).unwrap();
         assert_eq!(count, 21);
-        assert_eq!(text.split('\n').collect::<Vec<_>>(), ids);
+        assert_eq!(
+            text.lines()
+                .filter_map(|line| line.strip_prefix("- **CVE:** "))
+                .collect::<Vec<_>>(),
+            ids
+        );
+    }
+
+    #[test]
+    fn copy_keeps_vendor_links_and_handles_missing_or_multiline_descriptions() {
+        let mut red_hat = advisory("CVE-2026-1001");
+        red_hat.origin = Origin::RedHat;
+        red_hat.systems = [System::RedHat].into();
+        red_hat.score = Some(8.5);
+        red_hat.cvss.clear();
+        red_hat.summary = "  Línea\ncon *texto* y <tags>".into();
+        let mut oracle = advisory("CVE-2026-1002");
+        oracle.origin = Origin::Oracle;
+        oracle.published = "2026-03-17T00:00:00".parse().unwrap();
+        oracle.summary.clear();
+        oracle.score = None;
+        oracle.systems.clear();
+        let alerts = history(&[&red_hat.id, &oracle.id]);
+        let (text, count) =
+            new_cve_markdown([&red_hat, &oracle].into_iter(), Some(&alerts)).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            text,
+            format!(
+                r"- **CVE:** CVE-2026-1001
+  - **Fecha de publicación:** {}
+  - **Severidad:** Alta
+  - **Puntaje CVSS:** 8.5
+  - **Productos afectados:** Red Hat Enterprise Linux
+  - **Descripción:** Línea con \*texto\* y \<tags\>
+  - **URL:** <https://access.redhat.com/security/cve/CVE-2026-1001>
+- **CVE:** CVE-2026-1002
+  - **Fecha de publicación:** 17/03/2026
+  - **Severidad:** Pendiente de evaluación
+  - **Puntaje CVSS:** No disponible
+  - **Productos afectados:** Sin identificar
+  - **Descripción:** Descripción no disponible
+  - **URL:** <https://linux.oracle.com/cve/CVE-2026-1002.html>",
+                red_hat.formatted_publication_date()
+            )
+        );
     }
 
     #[test]
     fn empty_list_leaves_clipboard_untouched() {
-        assert_eq!(cve_list(std::iter::empty()), None);
+        assert_eq!(
+            new_cve_markdown(std::iter::empty(), Some(&history(&[]))),
+            None
+        );
     }
 }

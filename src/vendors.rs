@@ -1,5 +1,5 @@
 use crate::{
-    catalog::System,
+    catalog::{Provider, System},
     feed::{Advisory, Origin, Source},
 };
 use anyhow::{Context, Result, ensure};
@@ -17,7 +17,7 @@ use std::{
 
 const MAX_BYTES: u64 = 48 * 1024 * 1024;
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     let Some((year, number)) = id.strip_prefix("CVE-").and_then(|s| s.split_once('-')) else {
         return false;
     };
@@ -118,7 +118,7 @@ impl Source {
                 "https://access.redhat.com/hydra/rest/securitydata/cve.json?after={since}&per_page=1000&include_package_state=true&page={page}"
             );
             let data = self
-                .http
+                .agent(Provider::RedHat)?
                 .get(url)
                 .call()?
                 .body_mut()
@@ -147,7 +147,7 @@ impl Source {
         for year in since.year()..=today.year() {
             let url =
                 format!("https://linux.oracle.com/security/oval/com.oracle.elsa-{year}.xml.bz2");
-            let mut response = self.http.get(url).call()?;
+            let mut response = self.agent(Provider::Oracle)?.get(url).call()?;
             let compressed = response.body_mut().as_reader().take(MAX_BYTES);
             let xml = BzDecoder::new(BufReader::new(compressed)).take(256 * 1024 * 1024);
             rows.extend(oracle_advisories(BufReader::new(xml), since)?);

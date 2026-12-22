@@ -1,7 +1,10 @@
+mod apple;
 mod catalog;
+mod distributions;
 mod feed;
 mod mac_appearance;
 mod mac_controls;
+mod microsoft;
 mod notifications;
 mod startup;
 mod store;
@@ -11,7 +14,7 @@ mod ui;
 mod vendors;
 
 use anyhow::Result;
-use catalog::{Preferences, SeverityFilter, System};
+use catalog::{Period, Preferences, Provider, SeverityFilter, System};
 use chrono::{DateTime, Local, Utc};
 use feed::{Advisory, Snapshot, Source};
 use gpui::{
@@ -37,7 +40,7 @@ enum PanelRequest {
 struct Monitor {
     dir: PathBuf,
     prefs: Preferences,
-    snapshot: Option<Snapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     source: Arc<Source>,
     tray: Option<Tray>,
     notifications: Option<Notifications>,
@@ -46,7 +49,7 @@ struct Monitor {
     window: Option<WindowHandle<Dashboard>>,
     checked: Option<DateTime<Utc>>,
     fetching: bool,
-    failed_sources: Vec<&'static str>,
+    failed_sources: Vec<(Provider, &'static str)>,
     prefs_error: Option<String>,
 }
 
@@ -73,7 +76,7 @@ impl Monitor {
             }
         };
         if let Some(cache) = &mut snapshot {
-            cache.rebuild();
+            cache.rebuild(&prefs.providers);
         }
         let history = match store::read(&dir.join("seen-critical.json")) {
             Ok(seen) => seen,
@@ -84,9 +87,9 @@ impl Monitor {
         };
         let mut monitor = Self {
             dir,
+            source: Arc::new(Source::new(prefs.providers.clone())),
             prefs,
-            snapshot,
-            source: Arc::new(Source::new()),
+            snapshot: snapshot.map(Arc::new),
             tray,
             notifications,
             history,
@@ -133,17 +136,21 @@ impl Monitor {
     }
 
     fn matching(&self) -> impl Iterator<Item = &Advisory> {
+        let today = Local::now().date_naive();
+        let dates = self.prefs.period.start(today)..=today;
         self.snapshot
             .iter()
             .flat_map(|snapshot| &snapshot.advisories)
-            .filter(|advisory| {
+            .filter(move |advisory| {
                 self.prefs.severities.matches(advisory.score)
                     && !advisory.systems.is_disjoint(&self.prefs.systems)
+                    && dates.contains(&advisory.publication_date())
             })
     }
 
     fn outdated_severity_cache(&self) -> bool {
-        self.prefs.severities.includes_noncritical()
+        self.prefs.providers.enabled(Provider::Nvd)
+            && self.prefs.severities.includes_noncritical()
             && self.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot.updated.is_some() && snapshot.reusable_sha().is_none()
             })
@@ -205,12 +212,14 @@ impl Monitor {
             (true, 1) => format!("1 aviso · {}", self.prefs.severities.label()),
             (true, count) => format!("{count} avisos · {}", self.prefs.severities.label()),
         };
-        let empty_message = if !configured {
+        let empty_message = if self.prefs.providers.is_empty() {
+            Some("Selecciona una fuente oficial en Configuración.")
+        } else if !configured {
             Some("Selecciona tus productos de producción para ver sus avisos.")
         } else if self.prefs.severities.is_empty() {
             Some("Marca al menos una severidad en Configuración.")
         } else if self.snapshot.is_none() {
-            Some("Los avisos aparecerán tras una consulta al NIST.")
+            Some("Los avisos aparecerán tras consultar las fuentes seleccionadas.")
         } else if total == 0 && self.outdated_severity_cache() {
             Some("Actualiza el feed del NIST para cargar las severidades seleccionadas.")
         } else if total == 0 {
@@ -271,14 +280,24 @@ impl Monitor {
     }
 
     fn status(&self) -> String {
+        if self.prefs.providers.is_empty() {
+            return "Consultas en pausa · Sin fuentes seleccionadas".into();
+        }
         if self.history_save_failed {
             return "No se pudo guardar cuáles avisos viste.".into();
         }
         if self.fetching {
-            return "Consultando NVD, Red Hat y Oracle…".into();
+            return format!("Consultando los últimos {} días…", self.prefs.period.days());
         }
         if !self.failed_sources.is_empty() {
-            return format!("Sin actualizar · {}", self.failed_sources.join(", "));
+            return format!(
+                "Sin actualizar · {}",
+                self.failed_sources
+                    .iter()
+                    .map(|(_, name)| *name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
         self.checked.map_or_else(
             || {
@@ -317,12 +336,31 @@ fn mark_visible_advisories_read(cx: &mut App) {
     cx.refresh_windows();
 }
 
+fn toggle_provider(provider: Option<Provider>, cx: &mut App) {
+    let mut prefs = cx.global::<Monitor>().prefs.clone();
+    prefs.providers.toggle(provider);
+    save_preferences(prefs, cx);
+}
+
 fn toggle_system(system: System, cx: &mut App) {
     let mut prefs = cx.global::<Monitor>().prefs.clone();
     if !prefs.systems.remove(&system) {
         prefs.systems.insert(system);
     }
     save_preferences(prefs, cx);
+}
+
+fn set_period(period: Period, cx: &mut App) {
+    let mut prefs = cx.global::<Monitor>().prefs.clone();
+    let previous = prefs.period;
+    if previous == period {
+        return;
+    }
+    prefs.period = period;
+    save_preferences(prefs, cx);
+    if period.days() > previous.days() && cx.global::<Monitor>().prefs.period == period {
+        refresh(cx);
+    }
 }
 
 fn toggle_severity(severity: SeverityFilter, cx: &mut App) {
@@ -332,6 +370,7 @@ fn toggle_severity(severity: SeverityFilter, cx: &mut App) {
 }
 
 fn save_preferences(prefs: Preferences, cx: &mut App) {
+    let mut added = false;
     let monitor = cx.global_mut::<Monitor>();
     match store::write(&monitor.dir.join("settings.json"), &prefs) {
         Ok(()) => {
@@ -340,6 +379,16 @@ fn save_preferences(prefs: Preferences, cx: &mut App) {
                 && let Some(notifications) = &monitor.notifications
             {
                 notifications.request_permission();
+            }
+            if monitor.prefs.providers != prefs.providers {
+                added = prefs.providers.adds_to(&monitor.prefs.providers);
+                monitor.source.set_providers(&prefs.providers);
+                monitor
+                    .failed_sources
+                    .retain(|(id, _)| prefs.providers.enabled(*id));
+                if let Some(snapshot) = &mut monitor.snapshot {
+                    Arc::make_mut(snapshot).rebuild(&prefs.providers);
+                }
             }
             monitor.prefs = prefs;
             monitor.prefs_error = None;
@@ -351,14 +400,20 @@ fn save_preferences(prefs: Preferences, cx: &mut App) {
     }
     monitor.update_tray();
     cx.refresh_windows();
+    if added {
+        refresh(cx);
+    }
 }
 
 fn refresh(cx: &mut App) {
     let monitor = cx.global_mut::<Monitor>();
-    if monitor.fetching {
+    if monitor.fetching || monitor.prefs.providers.is_empty() {
         return;
     }
     monitor.fetching = true;
+    let period = monitor.prefs.period;
+    let providers = monitor.prefs.providers.clone();
+    let requested = providers.clone();
     let source = Arc::clone(&monitor.source);
     let cache = monitor.snapshot.clone().unwrap_or_default();
     let path = monitor.dir.join("recent.json");
@@ -366,9 +421,9 @@ fn refresh(cx: &mut App) {
     cx.refresh_windows();
 
     let worker = cx.background_spawn(async move {
-        let (snapshot, failed) = source.refresh(cache);
-        if failed.len() < 3
-            && let Err(error) = store::write(&path, &snapshot)
+        let (snapshot, failed) = source.refresh(&cache, period, &requested);
+        if let Some(data) = &snapshot
+            && let Err(error) = store::write(&path, data)
         {
             eprintln!("No se pudo guardar la copia local: {error:#}");
         }
@@ -380,9 +435,20 @@ fn refresh(cx: &mut App) {
         let pulse = cx.update(|cx| {
             let monitor = cx.global_mut::<Monitor>();
             monitor.fetching = false;
-            monitor.failed_sources = failed;
-            let pulse = if monitor.failed_sources.len() < 3 {
-                monitor.snapshot = Some(snapshot);
+            let active = &monitor.prefs.providers;
+            let changed = active != &providers;
+            let extend = monitor.prefs.period.days() > period.days() || active.adds_to(&providers);
+            monitor.failed_sources = failed
+                .into_iter()
+                .filter(|(id, _)| active.enabled(*id))
+                .collect();
+            let pulse = if let Some(mut snapshot) = snapshot
+                && !active.is_empty()
+            {
+                if changed {
+                    snapshot.rebuild(active);
+                }
+                monitor.snapshot = Some(Arc::new(snapshot));
                 monitor.checked = Some(Utc::now());
                 monitor.check_notifications()
             } else {
@@ -390,6 +456,9 @@ fn refresh(cx: &mut App) {
             };
             monitor.update_tray();
             cx.refresh_windows();
+            if extend {
+                refresh(cx);
+            }
             pulse
         });
         if matches!(pulse, Ok(true)) {

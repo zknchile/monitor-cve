@@ -1,5 +1,5 @@
 use crate::{
-    catalog::{SeverityFilter, System},
+    catalog::{Period, Provider, SeverityFilter, System},
     mac_appearance::{Panel, appkit_view},
 };
 use async_channel::Sender;
@@ -25,16 +25,19 @@ pub enum Action {
     MarkAdvisoriesRead,
     ManageLogin,
     ToggleLogin,
+    ToggleProvider(Option<Provider>),
     ToggleSystem(System),
     ToggleSeverity(SeverityFilter),
+    SetPeriod(Period),
     Advisory(String),
-    CopyAllCves,
+    CopyNewCves,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Style {
     Push { primary: bool },
     Check { checked: bool },
+    Radio { checked: bool },
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -99,6 +102,19 @@ impl ControlFrame {
         self.place(action, title.into(), Style::Check { checked }, true)
             .w_full()
             .h(px(30.))
+    }
+
+    pub fn period(&self, period: Period, selected: Period) -> Canvas<()> {
+        self.place(
+            Action::SetPeriod(period),
+            format!("{} días", period.days()),
+            Style::Radio {
+                checked: period == selected,
+            },
+            true,
+        )
+        .w(px(98.))
+        .h(px(30.))
     }
 
     fn place(&self, action: Action, title: String, style: Style, enabled: bool) -> Canvas<()> {
@@ -228,14 +244,19 @@ impl MountedButton {
             self.button.setFrame(button_frame);
         }
 
-        if let Style::Check { checked } = appearance.style {
+        if let Style::Check { checked } | Style::Radio { checked } = appearance.style {
             let state = if checked {
                 NSControlStateValueOn
             } else {
                 NSControlStateValueOff
             };
             if self.appearance.is_none() {
-                self.button.setButtonType(NSButtonType::Switch);
+                self.button
+                    .setButtonType(if matches!(appearance.style, Style::Radio { .. }) {
+                        NSButtonType::Radio
+                    } else {
+                        NSButtonType::Switch
+                    });
             }
             if self.button.state() != state {
                 self.button.setState(state);
@@ -247,7 +268,7 @@ impl MountedButton {
         self.button.setTitle(&NSString::from_str(&appearance.title));
         self.button.setEnabled(appearance.enabled);
         match appearance.style {
-            Style::Check { .. } => {}
+            Style::Check { .. } | Style::Radio { .. } => {}
             Style::Push { primary } => {
                 self.button.setButtonType(NSButtonType::MomentaryPushIn);
                 self.button.setBordered(true);
